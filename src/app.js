@@ -265,12 +265,18 @@ function scheduleInputDraftSave() {
 
 function setInputTarget(sessionSlug) {
   if (state.targetSlug === sessionSlug && state.inputDraftSlug === sessionSlug) return;
+  const targetChanged = state.targetSlug !== sessionSlug;
   flushInputDraft();
   state.targetSlug = sessionSlug;
   state.inputDraftSlug = sessionSlug;
   elements.terminalInput.value = inputDraftFor(sessionSlug);
   resetInputHistoryNavigation();
   updateComposerConnection();
+  if (targetChanged && state.sessions.length) {
+    renderSessionList();
+    updateTerminalSubtitle();
+    if (state.mode === "multi" && state.clientActive) void refreshSessions({ quiet: true });
+  }
 }
 
 function updateComposerConnection() {
@@ -362,10 +368,11 @@ async function restoreClaimedSession({ refresh = false } = {}) {
   markActivity();
   checkStreamHealth();
   if (refresh || !state.sessions.length) await refreshSessions();
+  else void refreshSessions({ quiet: true });
   if (!state.clientActive) return;
   if (restoreSelection && state.mode === "overview") {
     const slug = rememberedSession();
-    if (slug) openSession(slug);
+    if (slug) openSession(slug, { refresh: false });
   }
   syncVisibleTerminals();
 }
@@ -755,6 +762,10 @@ function handleStreamMessage(message) {
     inputDelivery.ack(message.inputId, message.session);
     return;
   }
+  if (message.type === "sessions-changed") {
+    void refreshSessions({ quiet: true });
+    return;
+  }
   handleSessionMessage(message);
 }
 
@@ -843,7 +854,8 @@ function handleSessionMessage(message) {
     view.term.write(t("\r\n\x1b[33m[tmux 会话已结束；终端连接已关闭]\x1b[0m\r\n"));
     updateTerminalStatus(view);
     showToast(t("tmux session 已结束，正在返回总览"));
-    setTimeout(() => refreshSessions({ quiet: true }), 2500);
+    void refreshSessions({ quiet: true });
+    setTimeout(() => refreshSessions({ quiet: true }), 1500);
     return;
   }
   if (message.type === "error") {
@@ -1637,7 +1649,10 @@ function renderSessionList() {
   const filtered = state.sessions.filter((session) => `${sessionLabel(session)} ${session.name} ${session.path}`.toLowerCase().includes(query));
   elements.sessionList.innerHTML = filtered.length ? filtered.map((session) => {
     const status = sessionStatus(session);
-    return t`<div class="session-list-row"><button class="session-item ${state.activeSlug === session.slug ? "active" : ""}" data-open-session="${session.slug}" title="原名：${escapeHtml(session.name)}">
+    const active = state.mode === "multi"
+      ? state.targetSlug === session.slug
+      : state.activeSlug === session.slug;
+    return t`<div class="session-list-row"><button class="session-item ${active ? "active" : ""}" data-open-session="${session.slug}" title="原名：${escapeHtml(session.name)}">
       <span class="status-dot ${status.className}"></span><span class="session-copy"><strong>${escapeHtml(sessionLabel(session))}</strong>
       <small>${escapeHtml(compactPath(session.path))}</small></span><span class="session-badge">${session.windows}W</span></button>
       <button class="session-label-edit" data-edit-label="${session.slug}" title="修改显示名称" aria-label="修改 ${escapeHtml(sessionLabel(session))} 的显示名称">✎</button></div>`;
@@ -1751,7 +1766,29 @@ function renderTerminal() {
   renderSessionList();
 }
 
-function showOverview() {
+function syncTerminalMetadata(sessions) {
+  renderWindowStrip(sessions);
+  for (const session of sessions) {
+    const view = terminalViews.get(session.slug);
+    if (!view) continue;
+    view.name.textContent = sessionLabel(session);
+    view.name.title = t`原名：${session.name}`;
+    view.path.textContent = compactPath(activeWindow(session)?.path || session.path);
+  }
+  elements.newWindowButton.disabled = sessions.length !== 1;
+  elements.openTerminalTab.disabled = sessions.length !== 1;
+  elements.openCopyText.hidden = false;
+  if (sessions.length === 1) {
+    elements.viewTitle.textContent = sessionLabel(sessions[0]);
+  } else {
+    elements.viewTitle.textContent = t("多窗终端");
+  }
+  updateTerminalSubtitle();
+  updateComposerConnection();
+  renderSessionList();
+}
+
+function showOverview({ refresh = true } = {}) {
   flushInputDraft();
   state.mode = "overview";
   state.activeSlug = null;
@@ -1767,9 +1804,10 @@ function showOverview() {
   elements.openCopyText.hidden = true;
   renderSessionList();
   renderOverview();
+  if (refresh && state.clientActive && state.sessions.length) void refreshSessions({ quiet: true });
 }
 
-function openSession(slug) {
+function openSession(slug, { refresh = true } = {}) {
   if (!getSession(slug)) return;
   try { (isStandaloneApp() ? localStorage : sessionStorage).setItem("codex-terminal-last-session", slug); } catch {}
   state.mode = "focus";
@@ -1777,6 +1815,7 @@ function openSession(slug) {
   setInputTarget(slug);
   renderTerminal();
   closeSidebar();
+  if (refresh) void refreshSessions({ quiet: true });
 }
 
 function openMulti(slugs) {
@@ -1788,25 +1827,58 @@ function openMulti(slugs) {
   setInputTarget(valid[0]);
   renderTerminal();
   closeSidebar();
+  void refreshSessions({ quiet: true });
 }
+
+let refreshSessionsPromise = null;
+let refreshSessionsQueued = false;
+let refreshSessionsQuiet = true;
 
 async function refreshSessions({ quiet = false } = {}) {
   if (!state.clientActive) return;
-  try {
-    const data = await api("/api/sessions", { signal: AbortSignal.timeout(8000) });
-    state.sessions = data.sessions;
-    state.defaultCwd = data.defaultCwd;
-    const valid = new Set(state.sessions.map((session) => session.slug));
-    state.multiSelection = new Set([...state.multiSelection].filter((slug) => valid.has(slug)));
-    state.multiOpen = state.multiOpen.filter((slug) => valid.has(slug));
-    if (state.activeSlug && !valid.has(state.activeSlug)) showOverview();
-    else if (state.mode === "overview") {
-      renderSessionList(); renderOverview();
-    } else renderTerminal();
-    elements.refreshTime.textContent = t`更新于 ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
-  } catch (error) {
-    if (!quiet) showToast(error.message, "error");
+  if (!quiet) refreshSessionsQuiet = false;
+  if (refreshSessionsPromise) {
+    refreshSessionsQueued = true;
+    return refreshSessionsPromise;
   }
+  refreshSessionsPromise = (async () => {
+    do {
+      refreshSessionsQueued = false;
+      const currentQuiet = refreshSessionsQuiet;
+      refreshSessionsQuiet = true;
+      try {
+        const previousVisible = visibleSessions().map((session) => session.slug).join(",");
+        const data = await api("/api/sessions", { signal: AbortSignal.timeout(8000) });
+        state.sessions = data.sessions;
+        state.defaultCwd = data.defaultCwd;
+        const valid = new Set(state.sessions.map((session) => session.slug));
+        state.multiSelection = new Set([...state.multiSelection].filter((slug) => valid.has(slug)));
+        state.multiOpen = state.multiOpen.filter((slug) => valid.has(slug));
+        if (state.activeSlug && !valid.has(state.activeSlug)) {
+          showOverview({ refresh: false });
+        } else if (state.mode === "overview") {
+          renderSessionList();
+          renderOverview();
+        } else {
+          const nextSessions = visibleSessions();
+          const nextVisible = nextSessions.map((session) => session.slug).join(",");
+          if (!nextSessions.length) {
+            showOverview({ refresh: false });
+          } else if (previousVisible === nextVisible && nextSessions.every((session) => terminalViews.get(session.slug)?.visible)) {
+            syncTerminalMetadata(nextSessions);
+          } else {
+            renderTerminal();
+          }
+        }
+        elements.refreshTime.textContent = t`更新于 ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+      } catch (error) {
+        if (!currentQuiet) showToast(error.message, "error");
+      }
+    } while (refreshSessionsQueued && state.clientActive);
+  })().finally(() => {
+    refreshSessionsPromise = null;
+  });
+  return refreshSessionsPromise;
 }
 
 function setComposer(open) {
@@ -2329,8 +2401,17 @@ async function closeSession(slug) {
     await api(`/api/sessions/${slug}`, { method: "DELETE" });
     const view = terminalViews.get(slug);
     if (view) disposeTerminalView(view);
+    state.sessions = state.sessions.filter((item) => item.slug !== slug);
+    state.multiSelection.delete(slug);
+    state.multiOpen = state.multiOpen.filter((item) => item !== slug);
     showToast(t`Session ${sessionLabel(session)} 已结束`);
-    showOverview();
+    if (state.mode === "multi" && state.multiOpen.length > 0) {
+      renderTerminal();
+    } else if (state.activeSlug === slug || state.mode === "overview" || !visibleSessions().length) {
+      showOverview({ refresh: false });
+    } else {
+      renderSessionList();
+    }
     await refreshSessions({ quiet: true });
   } catch (error) { showToast(error.message, "error"); }
 }
@@ -2467,7 +2548,7 @@ elements.newSessionForm.addEventListener("submit", async (event) => {
     const data = await api("/api/sessions", { method: "POST", body: JSON.stringify(payload) });
     elements.newSessionDialog.close();
     await refreshSessions({ quiet: true });
-    openSession(data.session.slug);
+    openSession(data.session.slug, { refresh: false });
     showToast(t`Session ${sessionLabel(data.session)} 已创建`);
   } catch (error) { showToast(error.message, "error"); }
   finally { elements.createSessionSubmit.disabled = false; }
@@ -2482,7 +2563,7 @@ elements.newWindowForm.addEventListener("submit", async (event) => {
     await api(`/api/sessions/${session.slug}/windows`, { method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(event.currentTarget))) });
     elements.newWindowDialog.close();
     await refreshSessions({ quiet: true });
-    openSession(session.slug);
+    openSession(session.slug, { refresh: false });
     showToast(t`已在 ${sessionLabel(session)} 中创建 Window`);
   } catch (error) { showToast(error.message, "error"); }
   finally { elements.createWindowSubmit.disabled = false; }
@@ -2639,6 +2720,9 @@ document.addEventListener("visibilitychange", () => {
   else resumeForeground();
 });
 window.addEventListener("pageshow", resumeForeground);
+window.addEventListener("focus", () => {
+  if (!document.hidden && state.clientActive) void refreshSessions({ quiet: true });
+});
 window.addEventListener("online", () => {
   // An online event is only a network hint, not proof that the socket died.
   // Verify it first; preserve pending input and the current screen if it works.
@@ -2668,7 +2752,7 @@ setInterval(() => {
   updateComposerConnection();
 }, 1000);
 setInterval(() => {
-  if (!document.hidden && (state.mode === "overview" || elements.sidebar.classList.contains("open"))) refreshSessions({ quiet: true });
+  if (!document.hidden && state.clientActive) void refreshSessions({ quiet: true });
 }, 15000);
 setInterval(() => {
   const cutoff = Date.now() - terminalPanelKeepAliveMs;
@@ -2705,7 +2789,7 @@ async function start() {
   try {
     if (!(await claimBrowser())) return;
     await restoreClaimedSession({ refresh: true });
-    if (state.mode === "overview") showOverview();
+    if (state.mode === "overview") showOverview({ refresh: false });
   } catch (error) {
     showToast(error.message, "error");
     showTakeover({ occupied: false, phase: "stale" });

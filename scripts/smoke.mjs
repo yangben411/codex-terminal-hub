@@ -124,7 +124,7 @@ try {
   const inputId = `input_${Date.now()}`;
   socket = new WebSocket(`${base.replace(/^http/, "ws")}/api/terminal-stream?clientId=${clientId}`);
   await new Promise((resolve, reject) => {
-    let output = "", sent = false, pong = false, ack = false, sessionPong = false, disconnectedPong = false;
+    let output = "", sent = false, pong = false, ack = false, sessionPong = false, disconnectedPong = false, sessionsChanged = false;
     const timer = setTimeout(() => reject(new Error(`Terminal timeout: ${output.slice(-500)}`)), 10000);
     const send = data => socket.send(JSON.stringify(data));
     socket.on("error", error => { clearTimeout(timer); reject(error); });
@@ -135,6 +135,7 @@ try {
         send({ type: "subscribe", session: session.slug, cols: 90, rows: 24 });
         send({ type: "ping", clientAt: Date.now(), sessions: [session.slug], presence: { visible: true, focused: true } });
       }
+      if (message.type === "sessions-changed" && message.reason === "activate") sessionsChanged = true;
       if (message.type === "pong") {
         assert.equal(message.sessions?.[0]?.session, session.slug);
         assert.equal(message.sessions?.[0]?.connected, true);
@@ -156,7 +157,7 @@ try {
         }
       }
       if (message.type === "error") { clearTimeout(timer); reject(new Error(message.message)); }
-      if (pong && sessionPong && disconnectedPong && ack && output.includes(marker)) { clearTimeout(timer); resolve(); }
+      if (pong && sessionPong && disconnectedPong && sessionsChanged && ack && output.includes(marker)) { clearTimeout(timer); resolve(); }
     });
   });
   const history = await request(`/api/sessions/${session.slug}/history?refresh=1`);

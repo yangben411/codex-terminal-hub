@@ -373,6 +373,56 @@ function refreshInterestedHistoryCaches() {
       refreshSessionHistoryCache({ name: sessionName });
     }
   }
+  void checkExternalSessionChanges();
+}
+
+let lastSessionsSignature = null;
+let checkingSessionChanges = false;
+
+function sessionListSignature(sessions) {
+  return JSON.stringify(
+    [...sessions]
+      .sort((left, right) => left.name.localeCompare(right.name))
+      .map((session) => ({
+        name: session.name,
+        displayName: session.displayName || "",
+        path: session.path || "",
+        windows: session.windows,
+        attached: session.attached > 0 ? 1 : 0,
+        terminalReady: Boolean(session.terminalReady),
+        windowList: (session.windowList || []).map((window) => ({
+          index: window.index,
+          name: window.name || "",
+          active: Boolean(window.active),
+          panes: window.panes,
+          path: window.path || "",
+          command: window.command || "",
+        })),
+      })),
+  );
+}
+
+function notifySessionsChanged(reason = "changed") {
+  for (const record of terminalSockets) {
+    if (record.clientId !== activeClientId || record.socket.readyState !== WebSocket.OPEN) continue;
+    sendTerminalMessage(record.socket, { type: "sessions-changed", reason });
+  }
+}
+
+async function checkExternalSessionChanges() {
+  if (checkingSessionChanges || !activeClientId || !terminalSockets.size) return;
+  checkingSessionChanges = true;
+  try {
+    const previous = lastSessionsSignature;
+    const sessions = await listSessions();
+    const next = sessionListSignature(sessions);
+    if (previous !== null && next !== previous) {
+      notifySessionsChanged("tmux");
+    }
+  } catch {
+  } finally {
+    checkingSessionChanges = false;
+  }
 }
 
 function parseRows(output, keys) {
@@ -407,7 +457,10 @@ async function listSessions() {
     ["list-sessions", "-F", sessionFormat],
     { allowNoServer: true },
   );
-  if (!sessionOutput) return [];
+  if (!sessionOutput) {
+    lastSessionsSignature = sessionListSignature([]);
+    return [];
+  }
 
   const windowOutput = await runTmux(["list-windows", "-a", "-F", windowFormat]);
   const windows = parseRows(windowOutput, [
@@ -448,7 +501,9 @@ async function listSessions() {
       })),
   }));
 
-  return sessions.sort((left, right) => right.activity - left.activity);
+  const sorted = sessions.sort((left, right) => right.activity - left.activity);
+  lastSessionsSignature = sessionListSignature(sorted);
+  return sorted;
 }
 
 async function resolveSession(slug) {
@@ -563,12 +618,14 @@ async function ensureTerminalBroker(session, cols, rows) {
       terminalBrokers.delete(session.name);
       candidate.close();
       log("pty reclaimed", `${session.name} idle=${terminalBrokerIdleMs}ms`);
+      notifySessionsChanged("idle");
     },
   });
   terminalBrokers.set(session.name, broker);
   broker.onExit(() => {
     if (terminalBrokers.get(session.name) === broker) terminalBrokers.delete(session.name);
     queueMicrotask(() => broker.close());
+    notifySessionsChanged("exit");
   });
   try {
     await broker.start();
@@ -911,11 +968,13 @@ async function subscribeTerminal(record, message) {
     record.subscriptions.set(slug, subscription);
   }
   subscription.broker.resize(cols, rows);
-  if (!subscription.active) {
+  const activated = !subscription.active;
+  if (activated) {
     subscription.active = true;
     subscription.broker.addListener(subscription.listener);
   }
   await sendTerminalSnapshot(record, subscription);
+  if (activated) notifySessionsChanged("activate");
   log("stream subscribe finished", `id=${record.id} session=${slug} elapsedMs=${Date.now() - startedAt} open=${record.socket.readyState === WebSocket.OPEN}`);
 }
 
@@ -961,13 +1020,16 @@ async function handleTerminalSocketMessage(record, raw) {
   if (message.type === "active") {
     if (message.active === false) {
       forgetTerminalSubscription(record, subscription);
+      notifySessionsChanged("deactivate");
     } else {
       subscription.broker.resize(message.cols, message.rows);
-      if (!subscription.active) {
+      const activated = !subscription.active;
+      if (activated) {
         subscription.active = true;
         subscription.broker.addListener(subscription.listener);
       }
       await sendTerminalSnapshot(record, subscription);
+      if (activated) notifySessionsChanged("activate");
     }
     return;
   }
@@ -1091,6 +1153,7 @@ async function handleApi(request, response, url) {
     const payload = await readJson(request);
     const session = await createSession(payload);
     await workspace?.save();
+    notifySessionsChanged("create");
     sendJson(response, 201, { session });
     return true;
   }
@@ -1114,6 +1177,7 @@ async function handleApi(request, response, url) {
     historyInterest.delete(session.name);
     historyFailures.delete(session.name);
     historyOutputBytes.delete(session.name);
+    notifySessionsChanged("delete");
     sendJson(response, 200, { ok: true, session: session.name });
     return true;
   }
@@ -1146,6 +1210,7 @@ async function handleApi(request, response, url) {
       await runTmux(["set-option", "-u", "-t", `${exactTarget(session.name)}:`, "@codex_web_display_name"]);
     }
     await workspace?.save();
+    notifySessionsChanged("display-name");
     sendJson(response, 200, { session: { ...session, displayName } });
     return true;
   }
@@ -1189,6 +1254,7 @@ async function handleApi(request, response, url) {
   if (match[2] === "windows") {
     const window = await createWindow(session, payload);
     await workspace?.save();
+    notifySessionsChanged("create-window");
     sendJson(response, 201, { window });
     return true;
   }
@@ -1202,6 +1268,7 @@ async function handleApi(request, response, url) {
       "-t",
       `${session.name}:${payload.index}`,
     ]);
+    notifySessionsChanged("select-window");
     sendJson(response, 200, { ok: true });
     return true;
   }
