@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### 2026-11-28 — 移动端心跳容忍度提升与会话切换报错修复
+
+- 修复移动端切换应用或切换会话时弹出 `sessions.find`（`undefined is not an object (evaluating 'u.sessions.find')`）报错的问题：
+  - `api()` 在 HTTP 200 响应体被移动端后台挂起/中断导致 `response.json()` 失败时不再静默返回空对象 `{}`，并在 `refreshSessions` 中校验 `Array.isArray(data?.sessions)` 后再更新 `state.sessions`，同时对 `getSession` 与 `activeWindow` 的 `.find()` 调用做数组保护。
+- 修复切换会话时服务端抛出 `Terminal session is not subscribed` 导致当前视图进入“连接错误/已断开”的问题：服务端对已取消订阅会话迟到的 `ack`、`resize`、`active: false` 静默忽略，对 `active: true` 自动走订阅恢复流程。
+- 延长心跳间隔并大幅提升移动端断线容忍度：
+  - 前端 WebSocket 心跳探测间隔从 5s 延长至 15s，HTTP 心跳兜底间隔从 3s 延长至 10s；慢响应阈值（`slow`）从 15s 提升至 45s，握手超时从 30s 提升至 45s，静默断线阈值（`silent`）从 60s 提升至 180s（3 分钟）。
+  - 服务端客户端保活新鲜期（`clientHeartbeatFreshMs`）从 6s 提升至 25s，断线保护期（`clientDisconnectGraceMs`）从 15s 提升至 60s。
+  - 修复移动端切回前台时旧连接 `close` 未及时释放 `pendingStreamProbe` 导致新连接被阻塞 15～20 秒的问题，并在上一轮探测未收到回应时在下一心跳周期继续重发相同探测编号的 `ping`，避免单包丢失后静默等待至超时断开。
+
 ### 2026-11-27 — Session 列表变更、删除与激活自动刷新
 
 - 服务端在会话新建、删除、备注名更新、窗口新建/切换、终端激活/取消激活、PTY 退出/闲置回收，以及后台检测到外部 `tmux` 会话/窗口/命令状态变化时，主动通过 WebSocket 推送 `sessions-changed` 事件通知前端立即刷新会话列表。

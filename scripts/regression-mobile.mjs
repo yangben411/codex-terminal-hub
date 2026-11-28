@@ -156,14 +156,14 @@ try {
     const {state, terminalViews, pingStream, sessionLatency, checkStreamHealth} = hubTest;
     const view = [...terminalViews.values()][0];
     const socket = state.stream;
-    const delayedProbe = Date.now() - 20000;
+    const delayedProbe = Date.now() - 50000;
     state.streamProbeAt = delayedProbe;
     state.streamPongAt = delayedProbe;
     view.sessionProbeAt = delayedProbe;
     view.sessionPongAt = delayedProbe;
     if (sessionLatency(view) !== '响应较慢') throw new Error('stale RTT must become slow, not a false numeric latency');
     checkStreamHealth();
-    if (state.stream !== socket) throw new Error('20-second silence must retain socket');
+    if (state.stream !== socket) throw new Error('50-second silence must retain socket');
     pingStream();
     if (state.streamProbeAt !== delayedProbe) throw new Error('do not supersede a delayed probe');
     socket.message({type:'pong',clientAt:delayedProbe,sessions:[{session:view.slug,connected:true}]});
@@ -608,12 +608,12 @@ try {
       inputDelivery.flush(view.slug, true);
       if (failure === "handshake") {
         state.streamReady = false;
-        state.streamStartedAt = Date.now() - 31000;
+        state.streamStartedAt = Date.now() - 46000;
         state.stream.readyState = WebSocket.CONNECTING;
-      } else if (failure === "heartbeat") state.streamPongAt = Date.now() - 61000;
+      } else if (failure === "heartbeat") state.streamPongAt = Date.now() - 181000;
       else {
         view.inputReady = false;
-        view.subscriptionStartedAt = Date.now() - 61000;
+        view.subscriptionStartedAt = Date.now() - 181000;
       }
       checkStreamHealth();
       if (inputDelivery.job) throw new Error("uncertain input must be stopped");

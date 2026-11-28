@@ -37,9 +37,9 @@ const historyCacheCaptureTimeoutMs = boundedEnvNumber(
   1000,
   10000,
 );
-const clientHeartbeatFreshMs = boundedEnvNumber("CODEX_TERMINAL_CLIENT_FRESH_MS", 6000, 3000, 30000);
-const clientDisconnectGraceMs = boundedEnvNumber("CODEX_TERMINAL_CLIENT_GRACE_MS", 15000, clientHeartbeatFreshMs, 120000);
-const clientActivityWindowMs = boundedEnvNumber("CODEX_TERMINAL_CLIENT_ACTIVITY_MS", 30000, 5000, 300000);
+const clientHeartbeatFreshMs = boundedEnvNumber("CODEX_TERMINAL_CLIENT_FRESH_MS", 25000, 3000, 120000);
+const clientDisconnectGraceMs = boundedEnvNumber("CODEX_TERMINAL_CLIENT_GRACE_MS", 60000, clientHeartbeatFreshMs, 300000);
+const clientActivityWindowMs = boundedEnvNumber("CODEX_TERMINAL_CLIENT_ACTIVITY_MS", 90000, 5000, 600000);
 const terminalBrokerIdleMs = boundedEnvNumber("CODEX_TERMINAL_BROKER_IDLE_MS", 15 * 60 * 1000, 60 * 1000, 60 * 60 * 1000);
 const renderHighWaterBytes = boundedEnvNumber("CODEX_TERMINAL_RENDER_HIGH_WATER_BYTES", 256 * 1024, 32 * 1024, 2 * 1024 * 1024);
 const renderLowWaterBytes = Math.min(
@@ -1015,7 +1015,16 @@ async function handleTerminalSocketMessage(record, raw) {
     await subscribeTerminal(record, message);
     return;
   }
-  if (!subscription) throw new Error("Terminal session is not subscribed");
+  if (!subscription) {
+    if (message.type === "ack" || message.type === "resize" || (message.type === "active" && message.active === false)) {
+      return;
+    }
+    if (message.type === "active" && message.active !== false) {
+      await subscribeTerminal(record, message);
+      return;
+    }
+    throw new Error("Terminal session is not subscribed");
+  }
 
   if (message.type === "active") {
     if (message.active === false) {

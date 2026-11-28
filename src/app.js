@@ -301,7 +301,8 @@ function updateComposerConnection() {
 }
 
 function activeWindow(session) {
-  return session?.windowList.find((window) => window.active) || session?.windowList[0];
+  const list = Array.isArray(session?.windowList) ? session.windowList : [];
+  return list.find((window) => window.active) || list[0];
 }
 
 function sessionStatus(session) {
@@ -314,7 +315,8 @@ function sessionStatus(session) {
 }
 
 function getSession(slug) {
-  return state.sessions.find((session) => session.slug === slug);
+  const list = Array.isArray(state.sessions) ? state.sessions : [];
+  return list.find((session) => session.slug === slug);
 }
 
 async function api(path, options = {}) {
@@ -326,8 +328,17 @@ async function api(path, options = {}) {
       ...(options.headers || {}),
     },
   });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(errorText(data.error) || t`请求失败 (${response.status})`);
+  let data;
+  try {
+    data = await response.json();
+  } catch (error) {
+    if (response.ok) throw error;
+    data = {};
+  }
+  if (!response.ok) {
+    if (response.status === 409 && state.clientActive) void heartbeat();
+    throw new Error(errorText(data.error) || t`请求失败 (${response.status})`);
+  }
   return data;
 }
 
@@ -453,9 +464,11 @@ function renderConnectionProgressTime() {
 
 function pingStream() {
   if (pendingStreamProbe || !state.streamReady) return;
-  // Keep the outstanding probe ID so a slow but valid reply is still accepted.
-  if (state.streamProbeAt && Date.now() - state.streamProbeAt < connectionTimeouts.silent) return;
-  const clientAt = streamProbeCounter = Math.max(Date.now(), streamProbeCounter + 1);
+  // Keep the outstanding probe ID so a slow but valid reply is still accepted,
+  // while re-transmitting the probe on each interval in case a mobile packet dropped.
+  const clientAt = (state.streamProbeAt && Date.now() - state.streamProbeAt < connectionTimeouts.silent)
+    ? state.streamProbeAt
+    : (streamProbeCounter = Math.max(Date.now(), streamProbeCounter + 1));
   state.streamProbeAt = clientAt;
   const sessions = [...terminalViews.values()].filter(view => view.visible && view.serverActive && view.inputReady);
   for (const view of sessions) { view.sessionProbeAt = clientAt; view.sessionCheckStartedAt ||= Date.now(); }
@@ -618,6 +631,8 @@ function connectStream() {
   });
   socket.addEventListener("close", (event) => {
     if (state.stream !== socket) return;
+    const wasReady = state.streamReady;
+    pendingStreamProbe?.finish(false);
     inputDelivery.fail();
     state.streamReady = false;
     for (const view of terminalViews.values()) {
@@ -632,6 +647,9 @@ function connectStream() {
     if (event.code === 4001) {
       showTakeover({ occupied: true, phase: "live", inUse: true });
       return;
+    }
+    if (!wasReady && event.code === 1006 && state.clientActive) {
+      void heartbeat();
     }
     if (state.clientActive) {
       connectionProgress(1, t`通道已断开（${event.code}），正在自动重试；不会重发输入。`);
@@ -688,7 +706,7 @@ function closeStream(clearClient = true) {
   updateComposerConnection();
 }
 
-const sessionProbeTimeoutMs = 12000;
+const sessionProbeTimeoutMs = 45000;
 
 function sessionLatency(view) {
   if (foregroundRecovery || pendingStreamProbe) return t("确认连接中");
@@ -728,7 +746,8 @@ function probeSession(view) {
 function handleStreamMessage(message) {
   if (message.type === "session-pong") {
     const view = terminalViews.get(message.session);
-    if (!view || !view.serverActive || !view.inputReady || message.clientAt !== view.sessionProbeAt) return;
+    if (!view || !view.serverActive || !view.inputReady
+      || (message.clientAt !== view.sessionProbeAt && message.clientAt !== state.streamProbeAt)) return;
     view.sessionProbeAt = 0;
     view.sessionConnected = message.connected === true;
     view.sessionPongAt = message.connected ? Date.now() : 0;
@@ -1596,6 +1615,7 @@ function activateTerminalView(session) {
   view.lastVisibleAt = Date.now();
   view.panel.hidden = false;
   requestAnimationFrame(() => {
+    if (!view.visible) return;
     fitTerminal(view);
     if (!view.serverActive && state.streamReady) {
       connectionProgress(2, t`正在打开 ${sessionLabel(session)}，只同步当前屏幕。`);
@@ -1848,9 +1868,10 @@ async function refreshSessions({ quiet = false } = {}) {
       refreshSessionsQuiet = true;
       try {
         const previousVisible = visibleSessions().map((session) => session.slug).join(",");
-        const data = await api("/api/sessions", { signal: AbortSignal.timeout(8000) });
+        const data = await api("/api/sessions", { signal: AbortSignal.timeout(15000) });
+        if (!Array.isArray(data?.sessions)) throw new Error(t("会话列表数据无效"));
         state.sessions = data.sessions;
-        state.defaultCwd = data.defaultCwd;
+        if (typeof data.defaultCwd === "string") state.defaultCwd = data.defaultCwd;
         const valid = new Set(state.sessions.map((session) => session.slug));
         state.multiSelection = new Set([...state.multiSelection].filter((slug) => valid.has(slug)));
         state.multiOpen = state.multiOpen.filter((slug) => valid.has(slug));
@@ -1872,7 +1893,7 @@ async function refreshSessions({ quiet = false } = {}) {
         }
         elements.refreshTime.textContent = t`更新于 ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
       } catch (error) {
-        if (!currentQuiet) showToast(error.message, "error");
+        if (!currentQuiet && error?.name !== "AbortError" && !document.hidden) showToast(error.message, "error");
       }
     } while (refreshSessionsQueued && state.clientActive);
   })().finally(() => {
@@ -2742,10 +2763,10 @@ window.addEventListener("beforeunload", () => {
   closeStream(false);
 });
 
-setInterval(heartbeat, 3000);
+setInterval(heartbeat, 10000);
 setInterval(checkStreamHealth, 1000);
 setInterval(renderConnectionProgressTime, 1000);
-setInterval(pingStream, 5000);
+setInterval(pingStream, 15000);
 setInterval(() => {
   for (const view of terminalViews.values()) if (view.visible) updateTerminalStatus(view);
   updateTerminalSubtitle();
@@ -2753,7 +2774,7 @@ setInterval(() => {
 }, 1000);
 setInterval(() => {
   if (!document.hidden && state.clientActive) void refreshSessions({ quiet: true });
-}, 15000);
+}, 30000);
 setInterval(() => {
   const cutoff = Date.now() - terminalPanelKeepAliveMs;
   for (const view of terminalViews.values()) if (!view.visible && view.lastVisibleAt < cutoff) disposeTerminalView(view);

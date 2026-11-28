@@ -7,6 +7,7 @@
   const pairs = `
 响应较慢|Slow response
 响应较慢 · 保留连接，等待恢复|Slow response · keeping connection while waiting
+会话列表数据无效|Invalid session list response
 无法创建工作目录：|Cannot create working directory:\x20
 工作目录路径已被文件占用，请选择其他路径|A file already occupies this directory path. Choose another path.
 Codex CLI 未安装或不在 PATH 中。请先安装，或选择只打开 Shell。|Codex CLI is not installed or not on PATH. Install it or choose Shell only.

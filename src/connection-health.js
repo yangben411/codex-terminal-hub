@@ -1,5 +1,5 @@
 // Pure deadline checks shared by the browser watchdog and regression tests.
-export const connectionTimeouts = Object.freeze({ handshake: 30000, silent: 60000, foreground: 20000, slow: 15000 });
+export const connectionTimeouts = Object.freeze({ handshake: 45000, silent: 180000, foreground: 15000, slow: 45000 });
 export function connectionFailure({ now, startedAt, ready, pongAt, subscriptions = [] }) {
   if (!ready) return now - startedAt > connectionTimeouts.handshake ? "实时连接握手超时" : null;
   if (now - (pongAt || startedAt) > connectionTimeouts.silent) return "实时连接心跳超时";
