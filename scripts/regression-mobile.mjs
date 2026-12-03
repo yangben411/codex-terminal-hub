@@ -14,7 +14,7 @@ const compiled = await build({
   stdin: { contents: source + "\nwindow.hubTest = { state, connectionProgress, resumeForeground, heartbeat, pingStream, sessionLatency, getOrCreateClientId, checkStreamHealth, inputDelivery, terminalViews, openHistoryCache, returnToLive, loadEarlierHistory, fitTerminal };", resolveDir: `${root}/src`, loader: "js" },
   bundle: true, format: "esm", platform: "browser", write: false, outfile: "terminal.js",
 });
-let earlierRequests = 0, historyRequests = 0;
+let earlierRequests = 0, historyRequests = 0, failHistoryCount = 0;
 let delayPage = false;
 const session = { name: "fixture", displayName: "测试", slug: "Zml4dHVyZQ", path: "/tmp", windows: 1, attached: 1,
   windowList: [{ index: 0, name: "shell", active: true, panes: 1, path: "/tmp", command: "bash" }] };
@@ -23,6 +23,11 @@ const server = http.createServer(async (request, response) => {
   const json = body => { response.setHeader("Content-Type", "application/json"); response.end(JSON.stringify(body)); };
   if (url.pathname.includes("/history")) {
     historyRequests++;
+    if (failHistoryCount > 0) {
+      failHistoryCount--;
+      response.writeHead(503, { "Content-Type": "application/json" });
+      return response.end(JSON.stringify({ error: "最新历史缓存暂时无法建立，请稍后重试" }));
+    }
     if (url.searchParams.has("before")) {
       assert.equal(url.searchParams.get("snapshot"), "frozen-history-test", "pagination must retain the frozen snapshot identity");
       earlierRequests++;
@@ -164,7 +169,9 @@ try {
     if (sessionLatency(view) !== '响应较慢') throw new Error('stale RTT must become slow, not a false numeric latency');
     checkStreamHealth();
     if (state.stream !== socket) throw new Error('50-second silence must retain socket');
+    socket.dropPong = true;
     pingStream();
+    socket.dropPong = false;
     if (state.streamProbeAt !== delayedProbe) throw new Error('do not supersede a delayed probe');
     socket.message({type:'pong',clientAt:delayedProbe,sessions:[{session:view.slug,connected:true}]});
     if (state.streamProbeAt !== 0 || !sessionLatency(view).endsWith(' ms')) throw new Error('late valid pong must recover without reconnecting');
@@ -193,7 +200,10 @@ try {
   assert.match(await page.evaluate(() => window.__copiedText), /LIVE/);
   assert.equal(await page.locator("#copyTextDialog").evaluate(el => el.open), false, "successful mobile copy needs no dialog");
   const viewAction = async action => page.evaluate(action);
+  failHistoryCount = 2;
+  const requestsBeforeOpen = historyRequests;
   await viewAction(async () => { await hubTest.openHistoryCache([...hubTest.terminalViews.values()][0], { native: false }); });
+  assert.ok(historyRequests >= requestsBeforeOpen + 3, "openHistoryCache must keep retrying failed captures until success");
   await page.waitForTimeout(250);
 
   const copyPosition = await viewAction(() => [...hubTest.terminalViews.values()][0].historyTerm.buffer.active.viewportY);

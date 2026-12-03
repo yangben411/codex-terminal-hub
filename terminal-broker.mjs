@@ -56,6 +56,8 @@ export class TerminalBroker {
     this.serializer = null;
     this.terminalResponseDisposable = null;
     this.clipboardDisposable = null;
+    this.ptyDataDisposable = null;
+    this.ptyExitDisposable = null;
     this.listeners = new Set();
     this.exitListeners = new Set();
     this.replay = [];
@@ -134,11 +136,21 @@ export class TerminalBroker {
       },
     });
     this.startedAt = Date.now();
-    this.pty.onData((data) => this.#handleData(data));
-    this.pty.onExit(({ exitCode, signal }) => {
+    this.ptyDataDisposable = this.pty.onData((data) => this.#handleData(data));
+    this.ptyExitDisposable = this.pty.onExit(({ exitCode, signal }) => {
+      const exitedPty = this.pty;
       this.closed = true;
       this.pty = null;
+      this.ptyDataDisposable?.dispose();
+      this.ptyDataDisposable = null;
+      this.ptyExitDisposable?.dispose();
+      this.ptyExitDisposable = null;
+      try {
+        exitedPty?.destroy?.();
+      } catch {}
       this.#clearIdleTimer();
+      for (const waiter of this.parseWaiters) waiter.resolve();
+      this.parseWaiters = [];
       const details = { exitCode, signal, session: this.session };
       for (const listener of this.exitListeners) listener(details);
       this.logger("pty stopped", `${this.session} code=${exitCode} signal=${signal}`);
@@ -268,11 +280,17 @@ export class TerminalBroker {
     this.listeners.clear();
     this.exitListeners.clear();
     if (this.pty) {
-      try {
-        this.pty.kill();
-      } catch {}
+      const currentPty = this.pty;
       this.pty = null;
+      try {
+        if (typeof currentPty.destroy === "function") currentPty.destroy();
+        else currentPty.kill();
+      } catch {}
     }
+    this.ptyDataDisposable?.dispose();
+    this.ptyDataDisposable = null;
+    this.ptyExitDisposable?.dispose();
+    this.ptyExitDisposable = null;
     this.terminalResponseDisposable?.dispose();
     this.terminalResponseDisposable = null;
     this.clipboardDisposable?.dispose();

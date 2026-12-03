@@ -27,6 +27,8 @@ test('translate only owned literal pieces, never interpolated labels or terminal
   assert.equal(t`延迟 ${25} · 滚动缓存按需加载 · ${'/workspace/输入'}`,
     'Latency 25 · Scroll for history · /workspace/输入');
   assert.equal(t('会话已结束'), 'Session ended');
+  assert.equal(t`正在重试加载缓存（${2}）… · 回实时`, 'Retrying history (2)… · Go live');
+  assert.equal(t`正在持续加载最新缓存（重试 ${3}）…`, 'Loading latest history (retry 3)…');
 });
 test('known server error prefixes preserve raw error details and paths', () => {
   const {errorText} = load(null);

@@ -167,6 +167,11 @@ tmux 和 Codex 仍在后台运行。点击重新连接后，本页面会成为�
 tmux 会话已结束；终端连接已关闭|tmux session ended; terminal connection closed
 tmux session 已结束，正在返回总览|tmux session ended; returning to overview
 加载更早内容…|Loading earlier content…
+重试加载更早内容（|Retrying earlier content (
+正在重试加载缓存（|Retrying history (
+）… · 回实时|)… · Go live
+正在持续加载最新缓存（重试 |Loading latest history (retry\x20
+）…|)…
 顶部继续加载|Scroll up for more
 已到最早|Start of history
 正在冻结当前屏幕…|Freezing current screen…

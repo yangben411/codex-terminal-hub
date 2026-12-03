@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { createGzip } from "node:zlib";
+import { createGzip, gzipSync } from "node:zlib";
 import { pipeline } from "node:stream";
 import { acceptsGzip, matchesEtag } from "./static-http.mjs";
 import { access, stat, mkdir } from "node:fs/promises";
@@ -33,9 +33,9 @@ const historyCachePages = boundedEnvNumber("CODEX_TERMINAL_HISTORY_CACHE_PAGES",
 const historyCacheRebuildRatio = 0.8;
 const historyCacheCaptureTimeoutMs = boundedEnvNumber(
   "CODEX_TERMINAL_HISTORY_CAPTURE_TIMEOUT_MS",
-  3000,
+  8000,
   1000,
-  10000,
+  30000,
 );
 const clientHeartbeatFreshMs = boundedEnvNumber("CODEX_TERMINAL_CLIENT_FRESH_MS", 25000, 3000, 120000);
 const clientDisconnectGraceMs = boundedEnvNumber("CODEX_TERMINAL_CLIENT_GRACE_MS", 60000, clientHeartbeatFreshMs, 300000);
@@ -223,7 +223,7 @@ async function runTmux(args, options = {}) {
   }
 }
 
-async function captureSessionHistory(session) {
+async function captureSessionHistory(session, { reader = false } = {}) {
   const broker = terminalBrokers.get(session.name);
   if (broker && !broker.closed && broker.lastResizeAt > 0) {
     // agy (BubbleTea v2 InlineStrategy) debounces SIGWINCH by 150ms before
@@ -232,7 +232,10 @@ async function captureSessionHistory(session) {
     if (sinceResizeMs >= 0 && sinceResizeMs < 260) {
       await new Promise((resolve) => setTimeout(resolve, 260 - sinceResizeMs));
     }
-    await broker.waitUntilParsed();
+    await Promise.race([
+      broker.waitUntilParsed(),
+      new Promise((resolve) => setTimeout(resolve, 500)),
+    ]);
   }
   const target = `${exactTarget(session.name)}:`;
   const metadata = await runTmux([
@@ -283,14 +286,21 @@ async function captureSessionHistory(session) {
     activityBytesAtCapture: historyOutputBytes.get(session.name) || 0,
     degraded: captured.degraded,
     capturedAt: Date.now(),
-  }, pageLines);
+  }, pageLines, { reader });
 }
 
-function refreshSessionHistoryCache(session) {
+function refreshSessionHistoryCache(session, { reader = false } = {}) {
   const existing = historyRefreshes.get(session.name);
-  if (existing) return existing;
+  if (existing) {
+    return reader
+      ? existing.then((snapshot) => {
+        if (snapshot?.snapshotId) historyPages.markReader(session.name, snapshot.snapshotId);
+        return snapshot;
+      })
+      : existing;
+  }
 
-  const refresh = captureSessionHistory(session)
+  const refresh = captureSessionHistory(session, { reader })
     .then((snapshot) => {
       historySnapshots.set(session.name, snapshot);
       historyFailures.delete(session.name);
@@ -301,9 +311,7 @@ function refreshSessionHistoryCache(session) {
         failedAt: Date.now(),
         message: `${error.message || error}`,
       });
-      if (!historySnapshots.has(session.name)) {
-        log("history cache failed", `${session.name} ${error.message || error}`);
-      }
+      log("history cache failed", `${session.name} ${error.message || error}`);
       return null;
     })
     .finally(() => historyRefreshes.delete(session.name));
@@ -751,11 +759,22 @@ function applySecurityHeaders(response) {
 
 function sendJson(response, statusCode, payload) {
   applySecurityHeaders(response);
+  const raw = Buffer.from(JSON.stringify(payload), "utf8");
+  const request = response.req;
+  const gzip = raw.length >= 1024 && acceptsGzip(request?.headers?.["accept-encoding"]);
+  const body = gzip ? gzipSync(raw) : raw;
   response.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "Vary": "Accept-Encoding",
+    ...(gzip ? { "Content-Encoding": "gzip" } : {}),
+    "Content-Length": body.length,
   });
-  response.end(JSON.stringify(payload));
+  if (request?.method === "HEAD") {
+    response.end();
+    return;
+  }
+  response.end(body);
 }
 
 async function readJson(request) {
@@ -1246,13 +1265,20 @@ async function handleApi(request, response, url) {
       // A background capture may predate this reading request. Wait for it,
       // then capture anew; never silently return an old snapshot on failure.
       await historyRefreshes.get(session.name);
-      const snapshot = await refreshSessionHistoryCache(session);
+      const snapshot = await refreshSessionHistoryCache(session, { reader: true });
       if (!snapshot) {
         sendJson(response, 503, { error: "最新历史缓存暂时无法建立，请稍后重试" });
         return true;
       }
       sendJson(response, 200, { ...snapshot, source: "cache", pending: false, refreshing: false, cacheAgeMs: 0 });
       return true;
+    }
+    markHistoryInterest(session);
+    if (!historySnapshots.has(session.name) && historyRefreshes.has(session.name)) {
+      await Promise.race([
+        historyRefreshes.get(session.name),
+        new Promise((resolve) => setTimeout(resolve, 1200)),
+      ]);
     }
     sendJson(response, 200, cachedSessionHistory(session));
     return true;

@@ -9,6 +9,14 @@ import { HistorySelectionGuard, initialTextSelection } from "./history-selection
 import { GestureClipboard } from "./gesture-clipboard.js";
 import { InputDelivery } from "./input-delivery.js";
 import { connectionFailure, connectionTimeouts } from "./connection-health.js";
+import {
+  abortableDelay,
+  historyRetryDelay,
+  isFatalHistoryPageError,
+  pollPendingHistory,
+  retryUntilHistoryReady,
+  timeoutSignal,
+} from "./history-retry.js";
 import { pageIdentity } from "./page-identity.js";
 import "@xterm/xterm/css/xterm.css";
 
@@ -337,7 +345,9 @@ async function api(path, options = {}) {
   }
   if (!response.ok) {
     if (response.status === 409 && state.clientActive) void heartbeat();
-    throw new Error(errorText(data.error) || t`请求失败 (${response.status})`);
+    const error = new Error(errorText(data.error) || t`请求失败 (${response.status})`);
+    error.status = response.status;
+    throw error;
   }
   return data;
 }
@@ -391,7 +401,7 @@ async function restoreClaimedSession({ refresh = false } = {}) {
 function telemetry() {
   return {
     connection: {
-      version: "20261117-frozen-history", standalone: isStandaloneApp(),
+      version: "20261204-history-retry", standalone: isStandaloneApp(),
       timings: bootTimings,
       socketState: state.stream?.readyState ?? -1, ready: state.streamReady,
       verifying: Boolean(foregroundRecovery), idle: state.idleSuspended,
@@ -896,9 +906,13 @@ function updateTerminalStatus(view) {
     const newOutputBytes = Math.max(0, view.liveOutputBytes - view.historyLiveBaseline);
     const earlierState = view.historyLoadingEarlier
       ? t(" · 加载更早内容…")
-      : view.historyHasEarlier ? t(" · 顶部继续加载") : t(" · 已到最早");
+      : view.historyEarlierRetrying
+        ? t` · 重试加载更早内容（${view.historyEarlierRetryCount}）…`
+        : view.historyHasEarlier ? t(" · 顶部继续加载") : t(" · 已到最早");
     view.status.textContent = view.historyOpening
-      ? t("正在冻结当前屏幕…")
+      ? (view.historyRetryCount > 0
+        ? t`正在重试加载缓存（${view.historyRetryCount}）… · 回实时`
+        : t("正在冻结当前屏幕… · 回实时"))
       : t`缓存 · 冻结 ${ageSeconds}s${newOutputBytes ? ` · +${compactBytes(newOutputBytes)}` : ""}${earlierState} · 回实时`;
     view.status.classList.add("history");
     view.status.hidden = false;
@@ -925,41 +939,62 @@ function updateTerminalSubtitle() {
     : t`延迟 ${latency} · 一条连接 · ${sessions.length} 个 tmux sessions`;
 }
 
-function scheduleHistoryPreload(view) {
-  if (view.historyReady || view.historyPromise || view.historyPreloadTimer
-    || view.historyActive || view.historyOpening || !view.visible || document.hidden
-    || Date.now() < (view.historyRetryAt || 0)) return;
-  const socket = state.stream;
-  view.historyPreloadTimer = setTimeout(async () => {
-    view.historyPreloadTimer = null;
-    if (terminalViews.get(view.slug) !== view || state.stream !== socket
-      || !state.streamReady || !view.serverActive || !view.inputReady
-      || view.sessionConnected !== true || !sessionLatency(view).endsWith(" ms")
-      || !view.visible || document.hidden || view.historyReady || view.historyPromise
-      || view.historyActive || view.historyOpening) return;
-    // Use the cache endpoint: it registers background interest and reuses a
-    // captured page. Explicit history browsing still requests a fresh capture.
-    const snapshot = await loadHistoryCache(view);
-    view.historyRetryAt = snapshot ? 0 : Date.now() + 15000;
-  }, 1000);
+const historyRequestTimeoutMs = connectionTimeouts.handshake;
+
+function canPreloadHistory(view) {
+  return terminalViews.get(view?.slug) === view
+    && state.clientActive && state.streamReady
+    && view.serverActive && view.inputReady && view.sessionConnected === true
+    && view.visible && !document.hidden
+    && !view.historyReady && !view.historyActive && !view.historyOpening;
 }
 
-async function loadHistoryCache(view, { refresh = false } = {}) {
+function scheduleHistoryPreload(view, delayMs = 1000) {
+  if (!canPreloadHistory(view) || view.historyPromise || view.historyPreloadTimer) return;
+  view.historyPreloadTimer = setTimeout(async () => {
+    view.historyPreloadTimer = null;
+    if (!canPreloadHistory(view) || view.historyPromise) return;
+    // Use the cache endpoint: it registers background interest and reuses a
+    // captured page, retrying continuously until initial history is ready.
+    const controller = new AbortController();
+    view.historyPreloadAbort = controller;
+    const snapshot = await loadHistoryCache(view, { refresh: false, signal: controller.signal });
+    if (view.historyPreloadAbort === controller) view.historyPreloadAbort = null;
+    if (snapshot && view.historyReady) {
+      view.historyPreloadAttempt = 0;
+      updateTerminalStatus(view);
+      return;
+    }
+    if (controller.signal.aborted || !canPreloadHistory(view)) return;
+    view.historyPreloadAttempt = (view.historyPreloadAttempt || 0) + 1;
+    const retryDelay = historyRetryDelay(view.historyPreloadAttempt, { baseMs: 1000, maxMs: 10000 });
+    scheduleHistoryPreload(view, retryDelay);
+  }, delayMs);
+}
+
+async function loadHistoryCache(view, { refresh = false, signal = null } = {}) {
   if (view.historyPromise) {
-    const pending = await view.historyPromise;
-    if (!refresh) return pending;
+    if (!refresh || view.historyPromiseRefresh) return view.historyPromise;
+    // Cancel an in-flight background preload so an explicit history open does
+    // not wait behind a slow background transfer before starting ?refresh=1.
+    view.historyPreloadAbort?.abort();
+    await view.historyPromise.catch(() => null);
   }
-  view.historyPromise = api(`/api/sessions/${view.slug}/history${refresh ? "?refresh=1" : ""}`, { signal: AbortSignal.timeout(15000) })
-    .then(async (snapshot) => {
-      if (snapshot.pending) {
-        await new Promise((resolve) => setTimeout(resolve, Math.max(120, snapshot.retryAfterMs || 120)));
-        return api(`/api/sessions/${view.slug}/history`, { signal: AbortSignal.timeout(15000) });
-      }
-      return snapshot;
-    })
+  if (signal?.aborted) return null;
+  view.historyPromiseRefresh = refresh;
+  const requestTimer = timeoutSignal(historyRequestTimeoutMs, signal);
+  view.historyPromise = pollPendingHistory(
+    () => api(`/api/sessions/${view.slug}/history${refresh ? "?refresh=1" : ""}`, { signal: requestTimer.signal }),
+    () => api(`/api/sessions/${view.slug}/history`, { signal: requestTimer.signal }),
+    { signal: requestTimer.signal, maxWaitMs: 15000 },
+  )
     .then((snapshot) => {
+      if (requestTimer.signal.aborted) return null;
       if (!snapshot || snapshot.pending || typeof snapshot.content !== "string") throw new Error(t("最新缓存尚未就绪，请稍后重试"));
-      if (!refresh && view.historyCapturedAt === snapshot.capturedAt) return snapshot;
+      if (!refresh && view.historyReady && view.historyCapturedAt === snapshot.capturedAt) {
+        view.historyError = null;
+        return snapshot;
+      }
       view.historyCapturedAt = snapshot.capturedAt;
       view.historyContent = snapshot.content;
       view.historySnapshotId = snapshot.snapshotId;
@@ -971,6 +1006,7 @@ async function loadHistoryCache(view, { refresh = false } = {}) {
       return new Promise((resolve) => {
         view.historyTerm.write(snapshot.content, () => {
           view.historyReady = true;
+          view.historyError = null;
           view.historyTerm.scrollToBottom();
           updateTerminalStatus(view);
           resolve(snapshot);
@@ -978,29 +1014,76 @@ async function loadHistoryCache(view, { refresh = false } = {}) {
       });
     })
     .catch((error) => {
-      view.historyError = error.message || `${error}`;
+      if (!signal?.aborted) view.historyError = error.message || `${error}`;
       return null;
     })
-    .finally(() => { view.historyPromise = null; });
+    .finally(() => {
+      requestTimer.cleanup();
+      view.historyPromise = null;
+      view.historyPromiseRefresh = false;
+    });
   return view.historyPromise;
+}
+
+function isNearHistoryTop(view) {
+  const readerContent = view.selectionLayer?.classList.contains("native-history-reader")
+    ? view.selectionLayer.querySelector("pre")
+    : null;
+  if (readerContent && !readerContent.hidden) {
+    return readerContent.scrollTop <= readerContent.clientHeight * 2;
+  }
+  const preloadRows = Math.max(8, view.historyTerm.rows * 2);
+  return view.historyTerm.buffer.active.viewportY <= preloadRows;
+}
+
+function scheduleEarlierHistoryRetry(view, generation) {
+  clearTimeout(view.historyEarlierRetryTimer);
+  const delay = historyRetryDelay(view.historyEarlierRetryCount || 1, { baseMs: 1000, maxMs: 6000 });
+  view.historyEarlierRetryTimer = setTimeout(() => {
+    view.historyEarlierRetryTimer = null;
+    if (!view.historyActive || view.historyGeneration !== generation || composerHasFocus() || !view.historyHasEarlier) {
+      view.historyEarlierRetrying = false;
+      updateTerminalStatus(view);
+      return;
+    }
+    if (document.hidden || historyTextSelected(view)) {
+      scheduleEarlierHistoryRetry(view, generation);
+      return;
+    }
+    if (isNearHistoryTop(view)) void loadEarlierHistory(view);
+    else {
+      view.historyEarlierRetrying = false;
+      updateTerminalStatus(view);
+    }
+  }, delay);
 }
 
 async function loadEarlierHistory(view) {
   if (historyTextSelected(view)) return;
   if (!view.historyActive || view.historyOpening || view.historyLoadingEarlier || !view.historyHasEarlier || view.historyNextBefore === null || composerHasFocus()) return;
   const generation = view.historyGeneration;
+  clearTimeout(view.historyEarlierRetryTimer);
+  view.historyEarlierRetryTimer = null;
+  view.historyEarlierAbort?.abort();
+  const pageAbort = new AbortController();
+  view.historyEarlierAbort = pageAbort;
+  const pageTimer = timeoutSignal(historyRequestTimeoutMs, pageAbort.signal);
   view.historyLoadingEarlier = true;
   updateTerminalStatus(view);
   const before = view.historyNextBefore;
   let pageAdvanced = false;
   try {
-    const page = await api(`/api/sessions/${view.slug}/history?before=${encodeURIComponent(before)}&snapshot=${encodeURIComponent(view.historySnapshotId || "")}`);
+    const page = await api(`/api/sessions/${view.slug}/history?before=${encodeURIComponent(before)}&snapshot=${encodeURIComponent(view.historySnapshotId || "")}`, {
+      signal: pageTimer.signal,
+    });
     if (page.snapshotId !== view.historySnapshotId) throw new Error("History snapshot changed; return to live and reopen history.");
     // Discard responses from a reading session exited while the request ran.
     if (!view.historyActive || view.historyGeneration !== generation || composerHasFocus() || historyTextSelected(view)) return;
     if (!page?.content || !page.lines) {
       view.historyHasEarlier = false;
       view.historyNextBefore = null;
+      view.historyEarlierRetryCount = 0;
+      view.historyEarlierRetrying = false;
       return;
     }
     const needsSeparator = view.historyContent && page.content
@@ -1044,11 +1127,23 @@ async function loadEarlierHistory(view) {
     view.historyNextBefore = page.nextBefore ?? null;
     view.historyHasEarlier = Boolean(page.hasEarlier && page.nextBefore !== null);
     pageAdvanced = view.historyNextBefore !== null && view.historyNextBefore > before;
+    view.historyEarlierRetryCount = 0;
+    view.historyEarlierRetrying = false;
     view.historyError = null;
   } catch (error) {
+    if (pageAbort.signal.aborted || !view.historyActive || view.historyGeneration !== generation) return;
     view.historyError = error.message || `${error}`;
-    showToast(t`历史缓存加载失败：${view.historyError}`, "error");
+    if (isFatalHistoryPageError(error)) {
+      view.historyEarlierRetrying = false;
+      showToast(t`历史缓存加载失败：${view.historyError}`, "error");
+    } else {
+      view.historyEarlierRetryCount = (view.historyEarlierRetryCount || 0) + 1;
+      view.historyEarlierRetrying = true;
+      scheduleEarlierHistoryRetry(view, generation);
+    }
   } finally {
+    pageTimer.cleanup();
+    if (view.historyEarlierAbort === pageAbort) view.historyEarlierAbort = null;
     view.historyLoadingEarlier = false;
     if (view.historyActive && view.historyGeneration === generation) fitTerminal(view);
     updateTerminalStatus(view);
@@ -1064,54 +1159,90 @@ async function loadEarlierHistory(view) {
 
 async function openHistoryCache(view, { native = true } = {}) {
   if (composerHasFocus() || !view.visible) return false;
-  if (view.historyActive) return true;
+  if (view.historyActive) return view.historyOpenPromise || true;
   const generation = ++view.historyGeneration;
+  clearTimeout(view.historyPreloadTimer);
+  view.historyPreloadTimer = null;
+  view.historyPreloadAbort?.abort();
+  view.historyOpenAbort?.abort();
+  const openAbort = new AbortController();
+  view.historyOpenAbort = openAbort;
   view.historyActive = true;
   view.historyOpening = true;
-  view.historyReady = false;
+  view.historyRetryCount = 0;
   view.historyError = null;
   view.historyLayer.setAttribute("aria-busy", "true");
+  const waitLabel = view.historyLayer.querySelector(".history-wait");
+  if (waitLabel) waitLabel.textContent = t("正在加载最新缓存，请稍候…");
   for (const cancel of view.cancelHistoryGestures) cancel();
   view.historyFrozenAt = Date.now();
   view.historyLiveBaseline = view.liveOutputBytes;
   view.historyLayer.hidden = false;
   updateTerminalStatus(view);
 
-  // Capture tmux once when history mode starts. The history terminal then stays
-  // unchanged until the user returns to live mode.
-  const snapshot = await loadHistoryCache(view, { refresh: true });
-  if (!view.historyActive || view.historyGeneration !== generation || composerHasFocus()) return false;
-  if (!snapshot || !view.historyReady) {
-    view.historyActive = false;
-    view.historyOpening = false;
-    view.historyLayer.hidden = true;
-    view.historyLayer.removeAttribute("aria-busy");
-    updateTerminalStatus(view);
-    showToast(view.historyError || t("历史缓存仍在建立，请稍后再试"), "error");
-    return false;
-  }
-  if (!view.historyActive) return false;
-  view.historyFrozenAt = snapshot?.capturedAt || Date.now();
-  requestAnimationFrame(() => {
-    if (!view.historyActive || view.historyGeneration !== generation || composerHasFocus()) return;
-    try { view.historyFit.fit(); } catch {}
-    view.historyTerm.scrollToBottom();
-    view.historyTerm.scrollLines(-4);
-    view.historyOpening = false;
-    view.historyLayer.removeAttribute("aria-busy");
-    if (native && navigator.maxTouchPoints > 0 && window.matchMedia("(max-width: 900px)").matches) {
-      showHistorySelection(view, nativeHistoryText(view), { reader: true });
+  const openTask = (async () => {
+    // Capture tmux when history mode starts and retry continuously until
+    // ready, unless the user returns to live mode or leaves the view.
+    const snapshot = await retryUntilHistoryReady(
+      async () => {
+        const loaded = await loadHistoryCache(view, { refresh: true, signal: openAbort.signal });
+        return (loaded && view.historyReady) ? loaded : null;
+      },
+      {
+        signal: openAbort.signal,
+        shouldContinue: () => view.historyActive && view.historyGeneration === generation && !composerHasFocus() && view.visible,
+        isPaused: () => document.hidden,
+        baseMs: 800,
+        maxMs: 5000,
+        onRetry: (attempt) => {
+          view.historyRetryCount = attempt;
+          if (waitLabel) waitLabel.textContent = t`正在持续加载最新缓存（重试 ${attempt}）…`;
+          updateTerminalStatus(view);
+        },
+      },
+    );
+    if (view.historyOpenAbort === openAbort) view.historyOpenAbort = null;
+    if (!snapshot || !view.historyActive || view.historyGeneration !== generation || composerHasFocus() || !view.visible) {
+      if (view.historyActive && view.historyGeneration === generation) returnToLive(view, { focus: false });
+      return false;
     }
+    view.historyRetryCount = 0;
+    view.historyError = null;
+    view.historyFrozenAt = snapshot?.capturedAt || Date.now();
+    requestAnimationFrame(() => {
+      if (!view.historyActive || view.historyGeneration !== generation || composerHasFocus()) return;
+      try { view.historyFit.fit(); } catch {}
+      view.historyTerm.scrollToBottom();
+      view.historyTerm.scrollLines(-4);
+      view.historyOpening = false;
+      view.historyLayer.removeAttribute("aria-busy");
+      if (native && navigator.maxTouchPoints > 0 && window.matchMedia("(max-width: 900px)").matches) {
+        showHistorySelection(view, nativeHistoryText(view), { reader: true });
+      }
+      updateTerminalStatus(view);
+    });
     updateTerminalStatus(view);
+    return true;
+  })().finally(() => {
+    if (view.historyOpenPromise === openTask) view.historyOpenPromise = null;
   });
-  updateTerminalStatus(view);
-  return true;
+  view.historyOpenPromise = openTask;
+  return openTask;
 }
 
 function returnToLive(view, { focus = true } = {}) {
   closeHistorySelection(view);
   for (const cancel of view.cancelHistoryGestures) cancel();
   view.historyGeneration += 1;
+  view.historyOpenAbort?.abort();
+  view.historyOpenAbort = null;
+  view.historyEarlierAbort?.abort();
+  view.historyEarlierAbort = null;
+  clearTimeout(view.historyEarlierRetryTimer);
+  view.historyEarlierRetryTimer = null;
+  view.historyRetryCount = 0;
+  view.historyEarlierRetryCount = 0;
+  view.historyEarlierRetrying = false;
   if (!view.historyActive) {
     view.term.scrollToBottom();
     updateTerminalStatus(view);
@@ -1124,6 +1255,7 @@ function returnToLive(view, { focus = true } = {}) {
   view.term.scrollToBottom();
   if (focus) view.term.focus();
   updateTerminalStatus(view);
+  if (view.visible && !view.historyReady) scheduleHistoryPreload(view, 300);
 }
 
 function composerHasFocus() {
@@ -1228,6 +1360,7 @@ function installTouchScroller(view, host, getTerminal, { openHistoryOnUp = false
     host.addEventListener("wheel", (event) => {
       if (event.deltaY < 0 && !view.historyActive) {
         event.preventDefault();
+        if (composerHasFocus()) document.activeElement.blur();
         openHistoryCache(view);
       }
     }, { passive: false, capture: true });
@@ -1340,10 +1473,14 @@ function ensureTerminalView(session) {
   });
   view.status.addEventListener("click", () => {
     if (view.historyActive) returnToLive(view);
-    else openHistoryCache(view);
+    else {
+      if (composerHasFocus()) document.activeElement.blur();
+      openHistoryCache(view);
+    }
   });
   term.attachCustomWheelEventHandler((event) => {
     if (event.deltaY < 0 && !view.historyActive) {
+      if (composerHasFocus()) document.activeElement.blur();
       openHistoryCache(view);
       return false;
     }
@@ -1630,6 +1767,8 @@ function activateTerminalView(session) {
       view.lastSentCols = view.term.cols;
       view.lastSentRows = view.term.rows;
       streamSend({ type: "subscribe", session: view.slug, cols: view.term.cols, rows: view.term.rows });
+    } else if (view.serverActive && view.inputReady && view.sessionConnected === true && !view.historyReady) {
+      scheduleHistoryPreload(view, 300);
     }
   });
   return view;
@@ -2441,7 +2580,9 @@ function disposeTerminalView(view) {
   returnToLive(view, { focus: false });
   if (view.serverActive) streamSend({ type: "active", session: view.slug, active: false });
   view.resizeObserver?.disconnect();
+  view.historyPreloadAbort?.abort();
   clearTimeout(view.historyPreloadTimer);
+  clearTimeout(view.historyEarlierRetryTimer);
   clearTimeout(view.keyboardLiftTimer);
   view.term.dispose();
   view.historyTerm.dispose();
@@ -2738,7 +2879,12 @@ for (const name of ["pointerdown", "keydown", "touchstart"]) {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) { flushInputDraft(); heartbeat(); }
-  else resumeForeground();
+  else {
+    resumeForeground();
+    for (const view of terminalViews.values()) {
+      if (view.visible && !view.historyReady && !view.historyActive) scheduleHistoryPreload(view, 300);
+    }
+  }
 });
 window.addEventListener("pageshow", resumeForeground);
 window.addEventListener("focus", () => {

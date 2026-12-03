@@ -37,3 +37,14 @@ test("paging preserves ANSI, repeated lines, blank rows and unterminated final r
   }
   assert.equal(combined, "\x1b[31mred\x1b[0m\nsame\nsame\n\nlast\n");
 });
+
+test("reader snapshots survive background cache churn within memory budget", () => {
+  const store = new HistorySnapshots({ maxEntries: 4, maxBytes: 1024 * 1024 });
+  const readerPage = store.create("pcb", "line1\nline2\nline3\nline4\n", {}, 2, { reader: true });
+  for (let i = 0; i < 20; i++) {
+    store.create("other", `bg_${i}_a\nbg_${i}_b\n`, {}, 2);
+  }
+  const earlier = store.page("pcb", readerPage.snapshotId, readerPage.nextBefore);
+  assert.ok(earlier, "reader snapshot must not be evicted by unpaginated background refreshes");
+  assert.equal(earlier.content, "line1\nline2\n");
+});
