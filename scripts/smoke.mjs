@@ -176,7 +176,10 @@ try {
   assert.equal(expired.status, 410, "unknown versions cannot silently page through live history");
   await request(`/api/sessions/${session.slug}/windows`, { name: "second", cwd: directory, startup: "shell" });
   const listed = await request("/api/sessions");
-  assert.equal(listed.sessions[0].slug, session.slug, "most recently active session must appear first");
+  assert.ok(
+    listed.sessions.slice(0, 3).some(item => item.slug === session.slug),
+    "actively used session must stay in the stabilized Top 3",
+  );
   assert.equal(listed.sessions.find(item => item.slug === session.slug).windows, 2);
   assert.ok(!listed.sessions.some(item => item.name === "missing_cli"));
   const health = await request("/api/health");

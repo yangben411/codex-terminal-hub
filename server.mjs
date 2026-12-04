@@ -14,6 +14,7 @@ import { RenderFlow, TerminalBroker } from "./terminal-broker.mjs";
 import { HistorySnapshots } from "./history-snapshots.mjs";
 import { directorySuggestions, resolveDirectoryInput } from "./directory-suggestions.mjs";
 import { createSessionNames } from "./session-name.mjs";
+import { SessionUsageTracker } from "./session-ranking.mjs";
 import { TmuxWorkspace } from "./tmux-workspace.mjs";
 import { StreamAttempts } from "./stream-attempts.mjs";
 import { submitComposer } from "./composer-submit.mjs";
@@ -58,9 +59,25 @@ const historyInterest = new Map();
 const historyFailures = new Map();
 const historyOutputBytes = new Map();
 const sessionLastActiveAt = new Map();
+const sessionUsageFile = process.env.CODEX_TERMINAL_WORKSPACE_SAVE !== "0"
+  ? (process.env.CODEX_TERMINAL_USAGE_FILE
+    || (process.env.CODEX_TERMINAL_WORKSPACE_FILE
+      ? path.join(path.dirname(process.env.CODEX_TERMINAL_WORKSPACE_FILE), "session-usage.json")
+      : path.join(
+        rootDir,
+        ".local",
+        `session-usage${process.env.CODEX_TERMINAL_TMUX_SOCKET ? `-${process.env.CODEX_TERMINAL_TMUX_SOCKET}` : ""}.json`,
+      )))
+  : null;
+const sessionUsage = new SessionUsageTracker({ file: sessionUsageFile, log });
+let lastUsageSaveAt = 0;
 
-function touchSessionActivity(sessionName) {
-  if (sessionName) sessionLastActiveAt.set(sessionName, Date.now() / 1000);
+function touchSessionActivity(sessionName, kind = "visit") {
+  if (!sessionName) return;
+  const now = Date.now();
+  sessionLastActiveAt.set(sessionName, now / 1000);
+  if (kind === "input") sessionUsage.recordInput(sessionName, now);
+  else if (kind === "visit") sessionUsage.recordVisit(sessionName, now);
 }
 let activeClientId = null;
 let activeClientClaimedAt = 0;
@@ -387,6 +404,10 @@ function refreshInterestedHistoryCaches() {
     }
   }
   void checkExternalSessionChanges();
+  if (sessionUsage.dirty && Date.now() - lastUsageSaveAt >= 30000) {
+    lastUsageSaveAt = Date.now();
+    void sessionUsage.save();
+  }
 }
 
 let lastSessionsSignature = null;
@@ -518,9 +539,7 @@ async function listSessions() {
       })),
   }));
 
-  const sorted = sessions.sort(
-    (left, right) => (right.activity - left.activity) || left.name.localeCompare(right.name),
-  );
+  const sorted = sessionUsage.rank(sessions);
   lastSessionsSignature = sessionListSignature(sorted);
   return sorted;
 }
@@ -1014,7 +1033,24 @@ async function handleTerminalSocketMessage(record, raw) {
   const message = JSON.parse(raw.toString("utf8"));
   activeClientSeenAt = Date.now();
   if (message.type === "ping") {
-    if (message.presence) activeClientPresence = normalizeClientPresence(message.presence);
+    const now = Date.now();
+    if (message.presence) activeClientPresence = normalizeClientPresence(message.presence, now);
+    const elapsedSec = record.lastUsageSampleAt
+      ? Math.min(30, Math.max(0, (now - record.lastUsageSampleAt) / 1000))
+      : 0;
+    record.lastUsageSampleAt = now;
+    const activelyViewing = elapsedSec > 0
+      && activeClientPresence.visible
+      && !activeClientPresence.connection?.idle
+      && (now - activeClientPresence.lastActivityAt <= clientActivityWindowMs);
+    if (activelyViewing && Array.isArray(message.sessions)) {
+      for (const slug of message.sessions.slice(0, 4)) {
+        const current = record.subscriptions.get(`${slug}`);
+        if (current?.active && current.broker?.session) {
+          sessionUsage.recordActiveSeconds(current.broker.session, elapsedSec, now);
+        }
+      }
+    }
     if (!record.interactiveTimingLogged && activeClientPresence.connection?.timings?.firstInteractiveMs != null) {
       record.interactiveTimingLogged = true;
       log("browser first interactive", `id=${record.id} timings=${JSON.stringify(activeClientPresence.connection.timings)}`);
@@ -1093,7 +1129,7 @@ async function handleTerminalSocketMessage(record, raw) {
       else if (mode) throw new Error("终端正在其他交互模式中，请退出后再发送");
     }
     if (record.socket.readyState !== WebSocket.OPEN) return;
-    touchSessionActivity(subscription.broker.session);
+    touchSessionActivity(subscription.broker.session, "input");
     if (message.inputId) await submitComposer(value => subscription.broker.write(value), data);
     else subscription.broker.write(data);
     sendTerminalMessage(record.socket, {
@@ -1221,6 +1257,8 @@ async function handleApi(request, response, url) {
     historyFailures.delete(session.name);
     historyOutputBytes.delete(session.name);
     sessionLastActiveAt.delete(session.name);
+    sessionUsage.remove(session.name);
+    await sessionUsage.save();
     notifySessionsChanged("delete");
     sendJson(response, 200, { ok: true, session: session.name });
     return true;
@@ -1360,6 +1398,7 @@ terminalWebSocketServer.on("connection", (socket, request, context) => {
   const record = {
     id: randomUUID().slice(0, 8),
     startedAt: Date.now(),
+    lastUsageSampleAt: Date.now(),
     socket,
     clientId: context.clientId,
     subscriptions: new Map(),
@@ -1428,6 +1467,7 @@ function shutdown(signal) {
   // Save periodically/after explicit changes, not during OS teardown where
   // tmux may already have disappeared and look like an intentionally empty set.
   workspace?.stop();
+  void sessionUsage.save();
   for (const record of terminalSockets) record.socket.close(1001, "Server shutting down");
   for (const broker of terminalBrokers.values()) broker.close();
   server.close(() => process.exit(0));
@@ -1449,6 +1489,7 @@ const workspace = process.env.CODEX_TERMINAL_WORKSPACE_SAVE !== "0" ? new TmuxWo
     `tmux-workspace${process.env.CODEX_TERMINAL_TMUX_SOCKET ? `-${process.env.CODEX_TERMINAL_TMUX_SOCKET}` : ""}.json`),
   intervalMs: boundedEnvNumber("CODEX_TERMINAL_WORKSPACE_SAVE_MS", 60000, 1000, 3600000),
 }) : null;
+await sessionUsage.load();
 await workspace?.start();
 
 server.listen(port, host, () => {

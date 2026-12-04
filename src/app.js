@@ -275,10 +275,6 @@ function touchLocalSessionActivity(sessionSlug) {
   const session = getSession(sessionSlug);
   if (!session) return;
   session.activity = Math.max(Number(session.activity) || 0, Date.now() / 1000);
-  state.sessions.sort(
-    (left, right) => ((Number(right.activity) || 0) - (Number(left.activity) || 0))
-      || `${left.name || ""}`.localeCompare(`${right.name || ""}`),
-  );
 }
 
 function setInputTarget(sessionSlug) {
@@ -412,7 +408,7 @@ async function restoreClaimedSession({ refresh = false } = {}) {
 function telemetry() {
   return {
     connection: {
-      version: "20261204-session-list-refresh", standalone: isStandaloneApp(),
+      version: "20261204-top3-usage-rank", standalone: isStandaloneApp(),
       timings: bootTimings,
       socketState: state.stream?.readyState ?? -1, ready: state.streamReady,
       verifying: Boolean(foregroundRecovery), idle: state.idleSuspended,
