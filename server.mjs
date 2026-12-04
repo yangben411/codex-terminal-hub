@@ -57,6 +57,11 @@ const historyRefreshes = new Map();
 const historyInterest = new Map();
 const historyFailures = new Map();
 const historyOutputBytes = new Map();
+const sessionLastActiveAt = new Map();
+
+function touchSessionActivity(sessionName) {
+  if (sessionName) sessionLastActiveAt.set(sessionName, Date.now() / 1000);
+}
 let activeClientId = null;
 let activeClientClaimedAt = 0;
 let activeClientSeenAt = 0;
@@ -494,7 +499,11 @@ async function listSessions() {
     slug: sessionToSlug(session.name),
     windows: Number(session.windows),
     attached: Number(session.attached),
-    activity: Number(session.activity),
+    activity: Math.max(
+      Number(session.activity) || 0,
+      Number(session.lastAttached) || 0,
+      sessionLastActiveAt.get(session.name) || 0,
+    ),
     lastAttached: Number(session.lastAttached),
     terminalReady: terminalBrokers.has(session.name),
     windowList: windows
@@ -509,7 +518,9 @@ async function listSessions() {
       })),
   }));
 
-  const sorted = sessions.sort((left, right) => right.activity - left.activity);
+  const sorted = sessions.sort(
+    (left, right) => (right.activity - left.activity) || left.name.localeCompare(right.name),
+  );
   lastSessionsSignature = sessionListSignature(sorted);
   return sorted;
 }
@@ -987,6 +998,7 @@ async function subscribeTerminal(record, message) {
     record.subscriptions.set(slug, subscription);
   }
   subscription.broker.resize(cols, rows);
+  touchSessionActivity(session.name);
   const activated = !subscription.active;
   if (activated) {
     subscription.active = true;
@@ -1051,6 +1063,7 @@ async function handleTerminalSocketMessage(record, raw) {
       notifySessionsChanged("deactivate");
     } else {
       subscription.broker.resize(message.cols, message.rows);
+      touchSessionActivity(subscription.broker.session);
       const activated = !subscription.active;
       if (activated) {
         subscription.active = true;
@@ -1080,6 +1093,7 @@ async function handleTerminalSocketMessage(record, raw) {
       else if (mode) throw new Error("终端正在其他交互模式中，请退出后再发送");
     }
     if (record.socket.readyState !== WebSocket.OPEN) return;
+    touchSessionActivity(subscription.broker.session);
     if (message.inputId) await submitComposer(value => subscription.broker.write(value), data);
     else subscription.broker.write(data);
     sendTerminalMessage(record.socket, {
@@ -1180,6 +1194,7 @@ async function handleApi(request, response, url) {
     requireActiveClientRequest(request);
     const payload = await readJson(request);
     const session = await createSession(payload);
+    touchSessionActivity(session.name);
     await workspace?.save();
     notifySessionsChanged("create");
     sendJson(response, 201, { session });
@@ -1205,6 +1220,7 @@ async function handleApi(request, response, url) {
     historyInterest.delete(session.name);
     historyFailures.delete(session.name);
     historyOutputBytes.delete(session.name);
+    sessionLastActiveAt.delete(session.name);
     notifySessionsChanged("delete");
     sendJson(response, 200, { ok: true, session: session.name });
     return true;
@@ -1288,6 +1304,7 @@ async function handleApi(request, response, url) {
 
   if (match[2] === "windows") {
     const window = await createWindow(session, payload);
+    touchSessionActivity(session.name);
     await workspace?.save();
     notifySessionsChanged("create-window");
     sendJson(response, 201, { window });
@@ -1303,6 +1320,7 @@ async function handleApi(request, response, url) {
       "-t",
       `${session.name}:${payload.index}`,
     ]);
+    touchSessionActivity(session.name);
     notifySessionsChanged("select-window");
     sendJson(response, 200, { ok: true });
     return true;

@@ -271,6 +271,16 @@ function scheduleInputDraftSave() {
   state.inputDraftTimer = setTimeout(flushInputDraft, 180);
 }
 
+function touchLocalSessionActivity(sessionSlug) {
+  const session = getSession(sessionSlug);
+  if (!session) return;
+  session.activity = Math.max(Number(session.activity) || 0, Date.now() / 1000);
+  state.sessions.sort(
+    (left, right) => ((Number(right.activity) || 0) - (Number(left.activity) || 0))
+      || `${left.name || ""}`.localeCompare(`${right.name || ""}`),
+  );
+}
+
 function setInputTarget(sessionSlug) {
   if (state.targetSlug === sessionSlug && state.inputDraftSlug === sessionSlug) return;
   const targetChanged = state.targetSlug !== sessionSlug;
@@ -281,6 +291,7 @@ function setInputTarget(sessionSlug) {
   resetInputHistoryNavigation();
   updateComposerConnection();
   if (targetChanged && state.sessions.length) {
+    touchLocalSessionActivity(sessionSlug);
     renderSessionList();
     updateTerminalSubtitle();
     if (state.mode === "multi" && state.clientActive) void refreshSessions({ quiet: true });
@@ -401,7 +412,7 @@ async function restoreClaimedSession({ refresh = false } = {}) {
 function telemetry() {
   return {
     connection: {
-      version: "20261204-history-retry", standalone: isStandaloneApp(),
+      version: "20261204-session-list-refresh", standalone: isStandaloneApp(),
       timings: bootTimings,
       socketState: state.stream?.readyState ?? -1, ready: state.streamReady,
       verifying: Boolean(foregroundRecovery), idle: state.idleSuspended,
@@ -1452,9 +1463,11 @@ function ensureTerminalView(session) {
   term.onData((data) => {
     if (isTerminalProtocolReply(data)) return;
     state.lastActivityAt = Date.now();
+    touchLocalSessionActivity(view.slug);
     if (!streamSend({ type: "input", session: view.slug, data })) showToast(t("终端正在重连，请稍后重试"), "error");
   });
   term.onBinary((data) => {
+    touchLocalSessionActivity(view.slug);
     if (!streamSend({ type: "input", session: view.slug, data: btoa(data), encoding: "base64" })) {
       showToast(t("终端正在重连，请稍后重试"), "error");
     }
@@ -1963,12 +1976,16 @@ function showOverview({ refresh = true } = {}) {
   elements.openCopyText.hidden = true;
   renderSessionList();
   renderOverview();
-  if (refresh && state.clientActive && state.sessions.length) void refreshSessions({ quiet: true });
+  if (refresh) {
+    elements.sessionList.scrollTop = 0;
+    if (state.clientActive) void refreshSessions({ quiet: true });
+  }
 }
 
 function openSession(slug, { refresh = true } = {}) {
   if (!getSession(slug)) return;
   try { (isStandaloneApp() ? localStorage : sessionStorage).setItem("codex-terminal-last-session", slug); } catch {}
+  touchLocalSessionActivity(slug);
   state.mode = "focus";
   state.activeSlug = slug;
   setInputTarget(slug);
@@ -2375,7 +2392,12 @@ elements.copyTextDialog.addEventListener("close", () => {
   elements.copyTextContent.value = "";
 });
 
-function openSidebar() { elements.sidebar.classList.add("open"); elements.scrim.classList.add("open"); refreshSessions({ quiet: true }); }
+function openSidebar() {
+  elements.sidebar.classList.add("open");
+  elements.scrim.classList.add("open");
+  elements.sessionList.scrollTop = 0;
+  void refreshSessions({ quiet: true });
+}
 function closeSidebar() { elements.sidebar.classList.remove("open"); elements.scrim.classList.remove("open"); }
 
 function updateMultiHint() {
@@ -2598,6 +2620,7 @@ function sendKey(key) {
       return;
     }
     if (streamSend({ type: "input", session: view.slug, data: "\x1b[Z" })) {
+      touchLocalSessionActivity(view.slug);
       showToast(t("已发送 Shift+Tab，当前模式以终端提示为准"));
     } else showToast(t("终端正在重连，未发送模式切换"), "error");
     return;
@@ -2605,7 +2628,8 @@ function sendKey(key) {
   const codes = { escape: "\x1b", tab: "\t", enter: "\r", up: "\x1b[A", down: "\x1b[B", right: "\x1b[C", left: "\x1b[D", "shift-left": "\x1b[1;2D", "ctrl-c": "\x03", "ctrl-l": "\x0c" };
   const data = codes[key];
   if (!data || !state.targetSlug) return;
-  if (!streamSend({ type: "input", session: state.targetSlug, data })) showToast(t("终端正在重连"), "error");
+  if (streamSend({ type: "input", session: state.targetSlug, data })) touchLocalSessionActivity(state.targetSlug);
+  else showToast(t("终端正在重连"), "error");
 }
 
 function flushQueuedComposerInput(sessionSlug) {
@@ -2618,6 +2642,7 @@ function submitComposerInput() {
   const text = elements.terminalInput.value;
   if (!text.trim() || !state.targetSlug) return;
   const sessionSlug = state.targetSlug;
+  touchLocalSessionActivity(sessionSlug);
   const view = terminalViews.get(sessionSlug);
   if (view) returnToLive(view, { focus: false });
   flushInputDraft();
@@ -2629,9 +2654,24 @@ function submitComposerInput() {
 
 elements.sessionList.addEventListener("click", (event) => {
   const edit = event.target.closest("[data-edit-label]");
-  if (edit) return openSessionLabelDialog(edit.dataset.editLabel);
+  if (edit) {
+    void refreshSessions({ quiet: true });
+    return openSessionLabelDialog(edit.dataset.editLabel);
+  }
   const button = event.target.closest("[data-open-session]");
-  if (button) openSession(button.dataset.openSession);
+  if (button) {
+    openSession(button.dataset.openSession);
+    return;
+  }
+  void refreshSessions({ quiet: true });
+});
+elements.sidebar.addEventListener("click", (event) => {
+  if (sessionScrollDrag) return;
+  if (event.target.closest("#sessionList, #closeSidebar, #refreshButton, #newSessionButton, #languageSelect")) return;
+  void refreshSessions({ quiet: true });
+});
+elements.sessionSearch.addEventListener("focus", () => {
+  void refreshSessions({ quiet: true });
 });
 elements.sessionList.addEventListener("scroll", syncSessionScrollbar, { passive: true });
 elements.sessionScrollbar.addEventListener("pointerdown", (event) => {
