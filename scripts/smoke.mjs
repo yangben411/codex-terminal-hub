@@ -26,6 +26,7 @@ try {
     cwd: root,
     env: { ...process.env, CODEX_TERMINAL_HOST: "127.0.0.1", CODEX_TERMINAL_PORT: "0",
       CODEX_TERMINAL_DEFAULT_CWD: directory, CODEX_TERMINAL_TMUX_SOCKET: socketName,
+      CODEX_TERMINAL_TAKEOVER_HOLD_MS: "60",
       CODEX_TERMINAL_WORKSPACE_SAVE: "1", CODEX_TERMINAL_WORKSPACE_FILE: path.join(directory, "workspace.json"),
       CODEX_PATH: path.join(directory, "not-installed"), TMUX_PATH: tmuxPath },
     stdio: ["ignore", "pipe", "pipe"],
@@ -61,7 +62,9 @@ try {
   assert.equal((await request("/api/client/claim", { clientId: otherClient, force: true })).active, true);
   assert.equal((await request("/api/client/claim", { clientId, reason: "foreground" })).active, false,
     "old page cannot reclaim after a newer explicit takeover");
-  assert.equal((await request("/api/client/claim", { clientId, force: true })).active, true);
+  await new Promise(resolve => setTimeout(resolve, 90));
+  assert.equal((await request("/api/client/claim", { clientId, visible: true, focused: true, reason: "foreground" })).active, true,
+    "foreground page automatically takes over once previous owner has no open socket or is backgrounded");
   assert.deepEqual((await request("/api/sessions")).sessions, [], "first run works without any tmux server");
   await runTmux("new-session", "-d", "-s", "fixture", "/bin/bash --noprofile --norc");
   await runTmux("set-option", "-g", "default-shell", "/bin/bash");

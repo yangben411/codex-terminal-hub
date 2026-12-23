@@ -52,6 +52,8 @@ const state = {
   streamReady: false,
   streamAttempt: 0,
   streamTimer: null,
+  hasConnectedOnce: false,
+  manualClaimInProgress: false,
   idleSuspended: false,
   inputHistoryIndex: -1,
   inputHistoryDraft: "",
@@ -408,7 +410,7 @@ async function restoreClaimedSession({ refresh = false } = {}) {
 function telemetry() {
   return {
     connection: {
-      version: "20261204-top3-usage-rank", standalone: isStandaloneApp(),
+      version: "20261223-seamless-reconnect", standalone: isStandaloneApp(),
       timings: bootTimings,
       socketState: state.stream?.readyState ?? -1, ready: state.streamReady,
       verifying: Boolean(foregroundRecovery), idle: state.idleSuspended,
@@ -457,9 +459,12 @@ let pendingStreamProbe = null;
 let connectionStep = null;
 let connectionStepAt = 0;
 let connectionProgressHide = null;
+let connectionProgressDelay = null;
 let connectionWaiting = false;
 
 function connectionProgress(step, detail = "", waiting = false) {
+  clearTimeout(connectionProgressDelay);
+  connectionProgressDelay = null;
   const labels = [t("确认本页连接资格"), t("建立实时通道"), t("打开当前会话"), t("加载并显示首屏"), t("已连接，可以输入")];
   const panel = document.getElementById("connectionProgress");
   clearTimeout(connectionProgressHide);
@@ -471,7 +476,35 @@ function connectionProgress(step, detail = "", waiting = false) {
   document.getElementById("connectionProgressDetail").textContent = detail || t("正在处理，请稍候；后台任务继续运行。");
   panel.querySelectorAll("li").forEach((item, index) => { item.dataset.done = String(index <= step); });
   renderConnectionProgressTime();
-  if (step === 4) connectionProgressHide = setTimeout(() => { panel.hidden = true; }, 1500);
+  if (step === 4) {
+    state.manualClaimInProgress = false;
+    connectionProgressHide = setTimeout(() => { panel.hidden = true; }, 1500);
+  }
+}
+
+function autoConnectionProgress(step, detail = "", waiting = false) {
+  if (!state.hasConnectedOnce || state.manualClaimInProgress) {
+    connectionProgress(step, detail, waiting);
+    return;
+  }
+  const panel = document.getElementById("connectionProgress");
+  if (step === 4) {
+    clearTimeout(connectionProgressDelay);
+    connectionProgressDelay = null;
+    if (!panel.hidden) connectionProgress(4, detail, waiting);
+    return;
+  }
+  if (!panel.hidden) {
+    connectionProgress(step, detail, waiting);
+    return;
+  }
+  clearTimeout(connectionProgressDelay);
+  connectionProgressDelay = setTimeout(() => {
+    connectionProgressDelay = null;
+    if (!state.streamReady || ![...terminalViews.values()].some((v) => v.visible && v.inputReady)) {
+      connectionProgress(step, detail, waiting);
+    }
+  }, 3500);
 }
 
 function renderConnectionProgressTime() {
@@ -512,10 +545,19 @@ function verifyForegroundStream() {
   });
 }
 
+function sendPresenceUpdate() {
+  if (!state.streamReady || state.stream?.readyState !== WebSocket.OPEN) return false;
+  const clientAt = (streamProbeCounter = Math.max(Date.now(), streamProbeCounter + 1));
+  if (!pendingStreamProbe) state.streamProbeAt = clientAt;
+  const sessions = [...terminalViews.values()].filter(view => view.visible && view.serverActive && view.inputReady);
+  return streamSend({ type: "ping", clientAt, presence: telemetry(), sessions: sessions.map(view => view.slug) });
+}
+
 async function recoverClaimedStream() {
-  // Do not cancel a fresh handshake: its delayed upgrade can arrive after
-  // the replacement and evict the newer socket on a slow network.
-  if (state.stream?.readyState === WebSocket.CONNECTING
+  // Do not cancel a fresh handshake or a newly opened socket awaiting initial
+  // "ready": its delayed upgrade/init can otherwise evict or thrash sockets.
+  if ((state.stream?.readyState === WebSocket.CONNECTING
+    || (state.stream?.readyState === WebSocket.OPEN && !state.streamReady))
     && Date.now() - state.streamStartedAt < connectionTimeouts.handshake) return true;
   const epoch = claimEpoch;
   const socket = state.stream;
@@ -530,13 +572,14 @@ async function recoverClaimedStream() {
 }
 
 async function claimBrowser({ force = false, reason = "open", connect = true } = {}) {
-  connectionProgress(0, force ? t("正在将控制权交给本页。") : t("只有本页获准后才开始连接终端。") );
+  if (force) state.manualClaimInProgress = true;
+  autoConnectionProgress(0, force ? t("正在将控制权交给本页。") : t("只有本页获准后才开始连接终端。") );
   const epoch = ++claimEpoch;
   claimPending++;
   try {
     const result = await api("/api/client/claim", {
       method: "POST",
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(20000),
       body: JSON.stringify({ clientId: state.clientId, force, reason, ...telemetry() }),
     });
     if (epoch !== claimEpoch) return false;
@@ -594,7 +637,7 @@ async function heartbeat() {
       body: JSON.stringify({ clientId: state.clientId, ...telemetry() }),
     });
     if (epoch !== claimEpoch || claimPending) return;
-    if (!document.hidden && (!status.occupied || foregroundRecoveryNeeded || (status.active && !state.clientActive))) {
+    if (!document.hidden && (!status.occupied || status.phase === "stale" || !status.inUse || foregroundRecoveryNeeded || (status.active && !state.clientActive))) {
       await resumeForeground();
       return;
     }
@@ -623,7 +666,7 @@ function streamUrl() {
 
 function connectStream() {
   if (!state.clientActive || [WebSocket.OPEN, WebSocket.CONNECTING].includes(state.stream?.readyState)) return;
-  connectionProgress(1, t("本页已获准，正在连接服务端。历史缓存稍后加载。") );
+  autoConnectionProgress(1, t("本页已获准，正在连接服务端。历史缓存稍后加载。") );
   clearTimeout(state.streamTimer);
   state.streamReady = false;
   resetSessionLatency();
@@ -669,7 +712,7 @@ function connectStream() {
       void heartbeat();
     }
     if (state.clientActive) {
-      connectionProgress(1, t`通道已断开（${event.code}），正在自动重试；不会重发输入。`);
+      autoConnectionProgress(1, t`通道已断开（${event.code}），正在自动重试；不会重发输入。`);
       const delay = Math.min(10000, 500 * (2 ** state.streamAttempt++));
       state.streamTimer = setTimeout(connectStream, delay);
     }
@@ -695,7 +738,7 @@ function checkStreamHealth() {
   elements.connectionDot.classList.remove("online");
   const delay = Math.min(10000, 500 * (2 ** Math.min(state.streamAttempt++, 5)));
   showToast(t`${failureMessage}，正在重新连接`, "error");
-  connectionProgress(1, t`${failureMessage}，正在更换连接。`);
+  autoConnectionProgress(1, t`${failureMessage}，正在更换连接。`);
   state.streamTimer = setTimeout(() => {
     state.streamTimer = null;
     connectStream();
@@ -726,15 +769,20 @@ function closeStream(clearClient = true) {
 const sessionProbeTimeoutMs = 45000;
 
 function sessionLatency(view) {
-  if (foregroundRecovery || pendingStreamProbe) return t("确认连接中");
-  if (!state.clientActive || !state.streamReady || state.stream?.readyState !== WebSocket.OPEN) return t("已断开");
+  if (!state.clientActive || !state.streamReady || state.stream?.readyState !== WebSocket.OPEN) {
+    return (foregroundRecovery || pendingStreamProbe) ? t("确认连接中") : t("已断开");
+  }
   if (view?.sessionConnected === false || [t("会话已结束"), t("连接错误")].includes(view?.flowState)) return t("已断开");
-  if (!view || !view.serverActive || !view.inputReady) return t("未连接");
+  if (!view || !view.serverActive || !view.inputReady) {
+    return (foregroundRecovery || pendingStreamProbe) ? t("确认连接中") : t("未连接");
+  }
   if (inputFailures.has(view.slug)) return t("输入未确认");
   const now = Date.now();
   if (now - (state.streamPongAt || state.streamStartedAt) > connectionTimeouts.slow
     || (view.sessionPongAt && now - view.sessionPongAt > connectionTimeouts.slow)
-    || (!view.sessionPongAt && view.sessionCheckStartedAt && now - view.sessionCheckStartedAt > connectionTimeouts.slow)) return t("响应较慢");
+    || (!view.sessionPongAt && view.sessionCheckStartedAt && now - view.sessionCheckStartedAt > connectionTimeouts.slow)) {
+    return (foregroundRecovery || pendingStreamProbe) ? t("确认连接中") : t("响应较慢");
+  }
   if (!view.sessionPongAt || view.sessionLatencyMs == null) return t("确认连接中");
   return `${Math.round(view.sessionLatencyMs)} ms`;
 }
@@ -769,8 +817,11 @@ function handleStreamMessage(message) {
     view.sessionConnected = message.connected === true;
     view.sessionPongAt = message.connected ? Date.now() : 0;
     view.sessionLatencyMs = message.connected ? Date.now() - message.clientAt : null;
-    if (message.connected && bootTimings.firstInteractiveMs === null) bootTimings.firstInteractiveMs = Math.round(performance.now());
-    if (view.visible && message.connected && connectionStep !== 4) connectionProgress(4, t("当前会话已确认可操作，历史在后台按需加载。") );
+    if (message.connected) {
+      if (bootTimings.firstInteractiveMs === null) bootTimings.firstInteractiveMs = Math.round(performance.now());
+      state.hasConnectedOnce = true;
+    }
+    if (view.visible && message.connected && connectionStep !== 4) autoConnectionProgress(4, t("当前会话已确认可操作，历史在后台按需加载。") );
     updateTerminalStatus(view);
     updateTerminalSubtitle();
     updateComposerConnection();
@@ -790,7 +841,7 @@ function handleStreamMessage(message) {
     state.streamReady = true;
     pingStream();
     syncVisibleTerminals();
-    if (!visibleSessions().length) connectionProgress(2, t("实时通道已建立；请选择要打开的 session，或新建一个。"), true);
+    if (!visibleSessions().length) autoConnectionProgress(2, t("实时通道已建立；请选择要打开的 session，或新建一个。"), true);
     updateComposerConnection();
     return;
   }
@@ -843,12 +894,33 @@ function handleSessionMessage(message) {
     return;
   }
   if (message.type === "snapshot") {
-    if (view.visible) connectionProgress(3, t("首屏已收到，正在渲染并确认输入通道。") );
+    if (view.visible) autoConnectionProgress(3, t("首屏已收到，正在渲染并确认输入通道。") );
     const sourceSocket = state.stream;
+    const incoming = message.data || "";
+    const unchanged = view.lastSnapshotData !== null
+      && !view.outputSinceSnapshot
+      && view.lastSnapshotData === incoming
+      && view.lastSnapshotCols === view.term.cols
+      && view.lastSnapshotRows === view.term.rows;
+    if (unchanged) {
+      view.lastSeq = message.seq;
+      streamSend({ type: "ack", session: view.slug, seq: message.seq });
+      view.flowState = t("实时");
+      view.inputReady = true;
+      probeSession(view);
+      updateTerminalStatus(view);
+      updateComposerConnection();
+      flushQueuedComposerInput(view.slug);
+      return;
+    }
     view.flowState = t("同步缓存");
     updateTerminalStatus(view);
+    view.lastSnapshotData = incoming;
+    view.lastSnapshotCols = view.term.cols;
+    view.lastSnapshotRows = view.term.rows;
+    view.outputSinceSnapshot = false;
     view.term.reset();
-    view.term.write(message.data || "", () => {
+    view.term.write(incoming, () => {
       if (state.stream !== sourceSocket || !view.serverActive) return;
       view.lastSeq = message.seq;
       streamSend({ type: "ack", session: view.slug, seq: message.seq });
@@ -864,6 +936,7 @@ function handleSessionMessage(message) {
   }
   if (message.type === "output") {
     const sourceSocket = state.stream;
+    view.outputSinceSnapshot = true;
     view.liveOutputBytes += (message.data || "").length;
     view.lastOutputAt = Date.now();
     view.term.write(message.data || "", () => {
@@ -1438,6 +1511,7 @@ function ensureTerminalView(session) {
     historyCapturedAt: null, historyFrozenAt: null, historyError: null,
     historyContent: "", historyNextBefore: null, historyHasEarlier: false, historyLoadingEarlier: false,
     liveOutputBytes: 0, lastOutputAt: 0, lastKeyboardLift: 0, lastSentCols: 0, lastSentRows: 0,
+    lastSnapshotData: null, lastSnapshotCols: 0, lastSnapshotRows: 0, outputSinceSnapshot: false,
     historyLiveBaseline: 0, inputReady: false,
   };
   terminalViews.set(session.slug, view);
@@ -1764,7 +1838,7 @@ function activateTerminalView(session) {
     if (!view.visible) return;
     fitTerminal(view);
     if (!view.serverActive && state.streamReady) {
-      connectionProgress(2, t`正在打开 ${sessionLabel(session)}，只同步当前屏幕。`);
+      autoConnectionProgress(2, t`正在打开 ${sessionLabel(session)}，只同步当前屏幕。`);
       view.inputReady = false;
       view.sessionPongAt = 0;
       view.sessionProbeAt = 0;
@@ -2914,17 +2988,29 @@ for (const name of ["pointerdown", "keydown", "touchstart"]) {
   window.addEventListener(name, markActivity, { passive: true });
 }
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) { flushInputDraft(); heartbeat(); }
-  else {
-    resumeForeground();
+  if (document.hidden) {
+    flushInputDraft();
+    if (!sendPresenceUpdate()) void heartbeat();
+  } else {
+    void resumeForeground();
     for (const view of terminalViews.values()) {
       if (view.visible && !view.historyReady && !view.historyActive) scheduleHistoryPreload(view, 300);
     }
   }
 });
 window.addEventListener("pageshow", resumeForeground);
+window.addEventListener("blur", () => {
+  sendPresenceUpdate();
+});
 window.addEventListener("focus", () => {
-  if (!document.hidden && state.clientActive) void refreshSessions({ quiet: true });
+  if (document.hidden) return;
+  if (state.clientActive) {
+    sendPresenceUpdate();
+    if (!state.streamReady) void resumeForeground();
+    void refreshSessions({ quiet: true });
+  } else {
+    void resumeForeground();
+  }
 });
 window.addEventListener("online", () => {
   // An online event is only a network hint, not proof that the socket died.
@@ -2962,7 +3048,9 @@ setInterval(() => {
   for (const view of terminalViews.values()) if (!view.visible && view.lastVisibleAt < cutoff) disposeTerminalView(view);
 }, 60000);
 setInterval(() => {
-  if (!state.clientActive || state.idleSuspended || Date.now() - state.lastActivityAt < terminalPanelKeepAliveMs) return;
+  // Never suspend a terminal that is actively visible on screen (e.g. watching
+  // a long Codex/agy run). Only pause hidden background tabs after idle timeout.
+  if (!document.hidden || !state.clientActive || state.idleSuspended || Date.now() - state.lastActivityAt < terminalPanelKeepAliveMs) return;
   state.idleSuspended = true;
   for (const view of terminalViews.values()) {
     if (!view.visible) continue;

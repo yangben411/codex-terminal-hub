@@ -41,6 +41,8 @@ const historyCacheCaptureTimeoutMs = boundedEnvNumber(
 const clientHeartbeatFreshMs = boundedEnvNumber("CODEX_TERMINAL_CLIENT_FRESH_MS", 25000, 3000, 120000);
 const clientDisconnectGraceMs = boundedEnvNumber("CODEX_TERMINAL_CLIENT_GRACE_MS", 60000, clientHeartbeatFreshMs, 300000);
 const clientActivityWindowMs = boundedEnvNumber("CODEX_TERMINAL_CLIENT_ACTIVITY_MS", 90000, 5000, 600000);
+const clientTakeoverHoldMs = boundedEnvNumber("CODEX_TERMINAL_TAKEOVER_HOLD_MS", 15000, 50, 120000);
+const serverSocketPingMs = 20000;
 const terminalBrokerIdleMs = boundedEnvNumber("CODEX_TERMINAL_BROKER_IDLE_MS", 15 * 60 * 1000, 60 * 1000, 60 * 60 * 1000);
 const renderHighWaterBytes = boundedEnvNumber("CODEX_TERMINAL_RENDER_HIGH_WATER_BYTES", 256 * 1024, 32 * 1024, 2 * 1024 * 1024);
 const renderLowWaterBytes = Math.min(
@@ -567,15 +569,39 @@ async function configureAdaptiveWindowSize(session) {
   );
 }
 
+function hasOpenSocketForClient(clientId) {
+  if (!clientId) return false;
+  for (const record of terminalSockets) {
+    if (record.clientId === clientId && record.socket.readyState === WebSocket.OPEN) return true;
+  }
+  return false;
+}
+
+function canAutoHandoffClient(payload = {}, now = Date.now()) {
+  if (!activeClientId) return true;
+  const current = clientPresenceSnapshot(activeClientId, now);
+  if (current.phase === "stale") return true;
+  const heldMs = now - (activeClientClaimedAt || 0);
+  if (heldMs < clientTakeoverHoldMs) return false;
+  const hasSocket = hasOpenSocketForClient(activeClientId);
+  if (!hasSocket) return true;
+  const inactiveBeyondWindow = now - (activeClientPresence.lastActivityAt || 0) > clientActivityWindowMs;
+  if (payload.visible === true && (!current.displayed || !current.focused || inactiveBeyondWindow)) {
+    return true;
+  }
+  return false;
+}
+
 async function claimBrowserClient(payload = {}) {
   const clientId = validateClientId(payload.clientId);
   const force = payload.force === true;
   let result;
   const operation = clientClaimQueue.then(async () => {
-    if (activeClientId && activeClientId !== clientId && !force) {
+    const now = Date.now();
+    if (activeClientId && activeClientId !== clientId && !force && !canAutoHandoffClient(payload, now)) {
       log("browser resume denied", `client=${clientId.slice(0, 8)} owner=${activeClientId.slice(0, 8)}`);
       result = {
-        ...clientPresenceSnapshot(clientId),
+        ...clientPresenceSnapshot(clientId, now),
         claimed: false,
         replacedPrevious: false,
         manualReconnectRequired: true,
@@ -585,6 +611,7 @@ async function claimBrowserClient(payload = {}) {
 
     const previousClientId = activeClientId;
     const changed = activeClientId !== clientId;
+    const autoHandoff = changed && !force && Boolean(previousClientId);
     activeClientId = clientId;
     activeClientSeenAt = Date.now();
     activeClientPresence = normalizeClientPresence(payload, activeClientSeenAt);
@@ -595,7 +622,8 @@ async function claimBrowserClient(payload = {}) {
           record.socket.close(4001, "Terminal opened in another browser");
         }
       }
-      log("browser claimed", `${clientId.slice(0, 8)} force=${force} reason=${["open", "manual", "foreground"].includes(payload.reason) ? payload.reason : "unknown"}`);
+      const reason = ["open", "manual", "foreground"].includes(payload.reason) ? payload.reason : "unknown";
+      log("browser claimed", `${clientId.slice(0, 8)} force=${force} auto=${autoHandoff} reason=${reason}`);
     }
     if (payload.reason === "foreground") log("browser resumed", `client=${clientId.slice(0, 8)} inherited=${!changed} state=${JSON.stringify(activeClientPresence.connection)}`);
     if (force && !changed) log("browser manual reconnect", `client=${clientId.slice(0, 8)} state=${JSON.stringify(activeClientPresence.connection)}`);
@@ -1399,11 +1427,18 @@ terminalWebSocketServer.on("connection", (socket, request, context) => {
     id: randomUUID().slice(0, 8),
     startedAt: Date.now(),
     lastUsageSampleAt: Date.now(),
+    lastPongAt: Date.now(),
     socket,
     clientId: context.clientId,
     subscriptions: new Map(),
     messageQueue: Promise.resolve(),
   };
+  socket._socket?.setKeepAlive?.(true, 15000);
+  socket._socket?.setNoDelay?.(true);
+  socket.on("pong", () => {
+    record.lastPongAt = Date.now();
+    if (record.clientId === activeClientId) activeClientSeenAt = record.lastPongAt;
+  });
   terminalSockets.add(record);
   log("stream open", `id=${record.id} client=${record.clientId.slice(0, 8)}`);
   socket.on("message", (data) => {
@@ -1461,9 +1496,19 @@ server.on("upgrade", async (request, socket, head) => {
   }
 });
 
+function pingActiveSockets() {
+  for (const record of terminalSockets) {
+    if (record.socket.readyState !== WebSocket.OPEN) continue;
+    try {
+      record.socket.ping();
+    } catch {}
+  }
+}
+
 function shutdown(signal) {
   log("shutting down", signal);
   clearInterval(historyCacheTimer);
+  clearInterval(socketPingTimer);
   // Save periodically/after explicit changes, not during OS teardown where
   // tmux may already have disappeared and look like an intentionally empty set.
   workspace?.stop();
@@ -1482,6 +1527,12 @@ const historyCacheTimer = setInterval(
   historyCacheRefreshMs,
 );
 historyCacheTimer.unref();
+
+const socketPingTimer = setInterval(
+  pingActiveSockets,
+  serverSocketPingMs,
+);
+socketPingTimer.unref();
 
 const workspace = process.env.CODEX_TERMINAL_WORKSPACE_SAVE !== "0" ? new TmuxWorkspace({
   tmuxPath, tmuxArgs, fallbackCwd: defaultCwd, log,
