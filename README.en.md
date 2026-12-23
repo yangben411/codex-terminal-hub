@@ -2,7 +2,7 @@
 
 A private, mobile-friendly browser interface for your persistent tmux sessions. Use a phone or another computer to check a running CLI, send commands, browse recent output, and manage projects through [Tailscale](https://tailscale.com/) Serve.
 
-[中文完整说明](README.md) · [Changelog](CHANGELOG.md) · [Configuration](docs/CONFIGURATION.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md)
+[中文完整说明](README.md) · [Changelog](CHANGELOG.md) · [Configuration](docs/CONFIGURATION.md) · [LLM / MCP API](docs/AGENT_API.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md)
 
 **Single user, trusted devices only. There is no application login. Anyone who can reach this service can obtain a shell with the host user's permissions. Keep the listener on loopback and restrict access using your tailnet policy. Never expose it with Tailscale Funnel or a public port.**
 

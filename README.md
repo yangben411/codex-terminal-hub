@@ -2,7 +2,7 @@
 
 把电脑上持续运行的 tmux 会话，变成手机和桌面浏览器都能操作的私人终端，通过 [Tailscale](https://tailscale.com/) 实现私有远程访问。
 
-[English](README.en.md) · [更新日志](CHANGELOG.md) · [配置](docs/CONFIGURATION.md) · [架构与缓存](docs/ARCHITECTURE.md) · [常见问题](docs/TROUBLESHOOTING.md) · [安全边界](SECURITY.md)
+[English](README.en.md) · [更新日志](CHANGELOG.md) · [配置](docs/CONFIGURATION.md) · [LLM 联合接入](docs/AGENT_API.md) · [架构与缓存](docs/ARCHITECTURE.md) · [常见问题](docs/TROUBLESHOOTING.md) · [安全边界](SECURITY.md)
 
 适合一个人在不同设备间切换，查看 Codex 输出、运行命令、管理多个项目。Codex 是可选的启动入口，普通 Shell 和其他终端程序同样能用。项目不是 OpenAI、tmux 或 Tailscale 的官方产品。
 
