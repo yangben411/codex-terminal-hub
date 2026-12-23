@@ -27,6 +27,7 @@ try {
     env: { ...process.env, CODEX_TERMINAL_HOST: "127.0.0.1", CODEX_TERMINAL_PORT: "0",
       CODEX_TERMINAL_DEFAULT_CWD: directory, CODEX_TERMINAL_TMUX_SOCKET: socketName,
       CODEX_TERMINAL_TAKEOVER_HOLD_MS: "60",
+      CODEX_TERMINAL_AGENT_TOKEN: "smoke_agent_rw_token",
       CODEX_TERMINAL_WORKSPACE_SAVE: "1", CODEX_TERMINAL_WORKSPACE_FILE: path.join(directory, "workspace.json"),
       CODEX_PATH: path.join(directory, "not-installed"), TMUX_PATH: tmuxPath },
     stdio: ["ignore", "pipe", "pipe"],
@@ -210,6 +211,21 @@ try {
   });
   assert.equal(staleStatus, 409);
   assert.equal(socket.readyState, WebSocket.OPEN, "stale handshake must not replace the newer live socket");
+  // Agent REST & MCP calls read/write tmux sessions in parallel without evicting the browser WebSocket.
+  const agentHeaders = { "Content-Type": "application/json", Authorization: "Bearer smoke_agent_rw_token" };
+  const agentMarker = `JOINT_LLM_${Date.now()}`;
+  const agentSend = await (await fetch(`${base}/api/agent/sessions/${encodeURIComponent(session.name)}/send`, {
+    method: "POST",
+    headers: agentHeaders,
+    body: JSON.stringify({
+      text: `printf '%s%s\\n' 'JOINT_LLM_' '${agentMarker.slice(10)}'`,
+      waitForIdleMs: 350,
+      timeoutMs: 5000,
+    }),
+  })).json();
+  assert.equal(agentSend.ok, true);
+  assert.match(agentSend.output, new RegExp(agentMarker));
+  assert.equal(socket.readyState, WebSocket.OPEN, "parallel LLM agent collaboration must never disconnect the browser");
   socket.close();
   for (const item of [session, duplicate.session]) await request(`/api/sessions/${item.slug}`, null, "DELETE");
   const afterDelete = JSON.parse(await readFile(path.join(directory, "workspace.json"), "utf8"));

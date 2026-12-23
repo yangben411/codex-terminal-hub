@@ -12,7 +12,7 @@
     "postinstall": "node scripts/fix-node-pty-permissions.mjs",
     "start": "node --env-file-if-exists=.env server.mjs",
     "build": "esbuild src/app.js --bundle --format=esm --platform=browser --target=es2022 --outfile=public/terminal.js --minify",
-    "check": "npm run build && node --check server.mjs && node --check terminal-broker.mjs && node --check public/terminal.js",
+    "check": "npm run build && node --check server.mjs && node --check agent-bridge.mjs && node --check session-ranking.mjs && node --check terminal-broker.mjs && node --check public/terminal.js",
     "test": "node --test test/*.test.mjs",
     "smoke": "node scripts/smoke.mjs",
     "doctor": "node --env-file-if-exists=.env scripts/doctor.mjs",

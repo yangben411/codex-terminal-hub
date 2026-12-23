@@ -18,6 +18,7 @@ import { SessionUsageTracker } from "./session-ranking.mjs";
 import { TmuxWorkspace } from "./tmux-workspace.mjs";
 import { StreamAttempts } from "./stream-attempts.mjs";
 import { submitComposer } from "./composer-submit.mjs";
+import { createAgentBridge } from "./agent-bridge.mjs";
 import { tmuxPath, tmuxArgs, codexPath, shellQuote, isExecutable } from "./runtime-paths.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -1188,10 +1189,30 @@ async function handleTerminalSocketMessage(record, raw) {
   throw new Error("Unknown terminal message");
 }
 
+const agentBridge = createAgentBridge({
+  readWriteToken: process.env.CODEX_TERMINAL_AGENT_TOKEN || "",
+  readOnlyToken: process.env.CODEX_TERMINAL_AGENT_READONLY_TOKEN || "",
+  listSessions,
+  runTmux,
+  exactTarget,
+  fieldSeparator,
+  terminalBrokers,
+  touchSessionActivity,
+  notifySessionsChanged,
+  readJson,
+  sendJson,
+  log,
+});
+
 async function handleApi(request, response, url) {
+  if (url.pathname === "/api/agent" || url.pathname.startsWith("/api/agent/")) {
+    return agentBridge.handleRest(request, response, url);
+  }
+
   if (request.method === "GET" && url.pathname === "/api/health") {
     sendJson(response, 200, {
       ok: true,
+      agentBridge: agentBridge.status(),
       workspacePersistence: workspace?.status() || { enabled: false },
       host,
       port,
@@ -1398,6 +1419,10 @@ async function handleApi(request, response, url) {
 const server = http.createServer(async (request, response) => {
   try {
     const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
+    if (url.pathname === "/mcp") {
+      await agentBridge.handleMcp(request, response, url);
+      return;
+    }
     if (url.pathname.startsWith("/api/")) {
       const handled = await handleApi(request, response, url);
       if (!handled) sendJson(response, 404, { error: "API endpoint not found" });
