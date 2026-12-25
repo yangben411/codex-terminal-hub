@@ -154,6 +154,7 @@ const MCP_TOOLS = [
 export function createAgentBridge({
   readWriteToken = "",
   readOnlyToken = "",
+  allowUnauthenticated = false,
   listSessions,
   runTmux,
   exactTarget,
@@ -167,7 +168,8 @@ export function createAgentBridge({
 }) {
   const rwToken = `${readWriteToken || ""}`.trim();
   const roToken = `${readOnlyToken || ""}`.trim();
-  const enabled = Boolean(rwToken || roToken);
+  const openAccess = allowUnauthenticated === true;
+  const enabled = Boolean(rwToken || roToken || openAccess);
 
   function authenticate(request, { write = false } = {}) {
     if (!enabled) {
@@ -178,6 +180,9 @@ export function createAgentBridge({
     const candidate = extractRequestToken(request);
     const isRw = rwToken && safeTokenMatch(rwToken, candidate);
     const isRo = !isRw && roToken && safeTokenMatch(roToken, candidate);
+    if (openAccess && !isRo) {
+      return { mode: "readwrite" };
+    }
     if (!isRw && !isRo) {
       const error = new Error("Invalid or missing Agent bearer token");
       error.statusCode = 401;
@@ -763,6 +768,7 @@ export function createAgentBridge({
     status() {
       return {
         enabled,
+        allowUnauthenticated: openAccess,
         readWriteConfigured: Boolean(rwToken),
         readOnlyConfigured: Boolean(roToken),
         restBasePath: "/api/agent",

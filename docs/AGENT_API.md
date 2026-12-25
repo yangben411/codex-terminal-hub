@@ -6,19 +6,24 @@
 
 ## 1. 配置与鉴权
 
-在 `.env` 中配置高强度令牌（已在本机 `.env` 自动生成）：
+在 `.env` 中配置高强度令牌，或在**仅限个人受控设备的私有 Tailnet（服务绑定 `127.0.0.1` + Tailscale Serve）**中显式开启免 Token 模式：
 
 ```dotenv
-# 读写令牌：可列出会话、读取屏幕/历史输出、向会话投递指令/按键、切换窗口
+# 方式 A（推荐）：配置静态读写令牌
 CODEX_TERMINAL_AGENT_TOKEN=cth_...
 
 # 可选只读令牌：仅允许列出会话与读取输出
 # CODEX_TERMINAL_AGENT_READONLY_TOKEN=cth_ro_...
+
+# 方式 B（仅限私有个人 Tailnet）：允许同 Tailscale 内网免 Token 直接读写
+# CODEX_TERMINAL_AGENT_ALLOW_UNAUTHENTICATED=1
 ```
 
-所有请求通过请求头携带令牌（二选一）：
+若使用令牌鉴权，所有请求通过请求头携带令牌（二选一）：
 - `Authorization: Bearer <TOKEN>`
 - `X-Agent-Token: <TOKEN>`
+
+（当 `.env` 开启 `CODEX_TERMINAL_AGENT_ALLOW_UNAUTHENTICATED=1` 时，可省略上述请求头直接调用。）
 
 通过 Tailscale Serve 暴露的内网地址（仅你的 Tailnet 设备可达）：
 - Base URL：`https://<你的机器名>.<你的tailnet>.ts.net`

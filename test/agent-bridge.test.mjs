@@ -145,3 +145,57 @@ test("Agent bridge enforces rw/ro tokens and drives real tmux read/write + MCP t
   assert.equal(readTool.result.isError, false);
   assert.match(readTool.result.content[0].text, new RegExp(marker));
 });
+
+test("Agent bridge allowUnauthenticated permits tokenless REST and MCP access on private tailnet", async (t) => {
+  const bridge = createAgentBridge({
+    allowUnauthenticated: true,
+    listSessions: async () => [{
+      name: "demo",
+      slug: "ZGVtbw",
+      displayName: "演示",
+      path: "/tmp",
+      windows: 1,
+      attached: 0,
+      activity: 1,
+      windowList: [{ index: 0, name: "zsh", active: true, panes: 1, path: "/tmp", command: "zsh" }],
+    }],
+    runTmux: async () => "",
+    exactTarget: (name) => `=${name}`,
+    fieldSeparator: "__sep__",
+    terminalBrokers: new Map(),
+    readJson: async (req) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      return chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+    },
+    sendJson: (res, code, body) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(body));
+    },
+  });
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    if (await bridge.handleMcp(req, res, url)) return;
+    if (await bridge.handleRest(req, res, url)) return;
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const rest = await fetch(`${base}/api/agent/sessions`);
+  assert.equal(rest.status, 200);
+  const restBody = await rest.json();
+  assert.equal(restBody.sessions[0].name, "demo");
+
+  const mcp = await fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(mcp.status, 200);
+  const mcpBody = await mcp.json();
+  assert.equal(mcpBody.result.tools.length, 4);
+});

@@ -4,7 +4,7 @@
 
 ### 2026-12-23 — Tailscale 同网络 LLM 旁路读写协同接口（REST `/api/agent/*` + MCP `/mcp`）
 
-- 新增 `agent-bridge.mjs` 并接入 `server.mjs`，提供独立于浏览器单窗口锁的 Bearer Token 鉴权接口（支持 `CODEX_TERMINAL_AGENT_TOKEN` 读写令牌与可选 `CODEX_TERMINAL_AGENT_READONLY_TOKEN` 只读令牌，采用常量时间比对）：
+- 新增 `agent-bridge.mjs` 并接入 `server.mjs`，提供独立于浏览器单窗口锁的旁路 Agent 接口（支持 `CODEX_TERMINAL_AGENT_TOKEN` 读写令牌、`CODEX_TERMINAL_AGENT_READONLY_TOKEN` 只读令牌，以及面向私有 Tailnet 的可选开关 `CODEX_TERMINAL_AGENT_ALLOW_UNAUTHENTICATED=1`，默认关闭）：
   - **旁路零干扰**：同 Tailnet 内的 LLM 并行读取或写入任意 `tmux` 会话时，不会抢占网页端 `activeClientId`，也不会触发后台会话尺寸缩放。
   - **HTTP REST 接口**：`GET /api/agent/sessions`（列出会话与前台命令状态）、`GET /api/agent/sessions/:session/output`（自动剥离 ANSI 控制符读取最近 N 行，支持 `waitForIdleMs` 等待输出稳定）、`POST /api/agent/sessions/:session/send`（兼容 TUI 多行输入、控制键投递及等待执行结果 `newOutput`）、`POST /api/agent/sessions/:session/select-window`。
   - **内置远程 MCP 端点（`POST /mcp`）**：实现 MCP Streamable HTTP JSON-RPC 2.0 协议，暴露 `tmux_list_sessions`、`tmux_read_output`、`tmux_send_input`、`tmux_select_window` 四个原生工具。

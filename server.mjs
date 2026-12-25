@@ -1192,6 +1192,7 @@ async function handleTerminalSocketMessage(record, raw) {
 const agentBridge = createAgentBridge({
   readWriteToken: process.env.CODEX_TERMINAL_AGENT_TOKEN || "",
   readOnlyToken: process.env.CODEX_TERMINAL_AGENT_READONLY_TOKEN || "",
+  allowUnauthenticated: process.env.CODEX_TERMINAL_AGENT_ALLOW_UNAUTHENTICATED === "1",
   listSessions,
   runTmux,
   exactTarget,
